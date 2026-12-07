@@ -222,3 +222,113 @@ func TestPruneStalePeersBackfillsLegacyRecords(t *testing.T) {
 		})
 	}
 }
+
+type testConnection struct {
+	handshake proto.Handshake
+	remote    netip.AddrPort
+	sent      []proto.Message
+	closed    int
+}
+
+func newTestConnection(ap, app string, version proto.Version) *testConnection {
+	return &testConnection{
+		handshake: proto.Handshake{AppName: app, Version: version, NodeName: "node", NodeNonce: 1},
+		remote:    netip.MustParseAddrPort(ap),
+	}
+}
+
+func (c *testConnection) Send(msg proto.Message)         { c.sent = append(c.sent, msg) }
+func (c *testConnection) Handshake() proto.Handshake     { return c.handshake }
+func (c *testConnection) RemoteAddrPort() netip.AddrPort { return c.remote }
+func (c *testConnection) Close()                         { c.closed++ }
+
+// suggestVersion makes the peer known to the registry, as it happens before every connection.
+func suggestVersion(t *testing.T, r *Registry, addr netip.Addr) {
+	_, err := r.SuggestVersion(addr)
+	require.NoError(t, err)
+}
+
+func TestRegisterPeer(t *testing.T) {
+	r := newTestRegistry(t)
+	c := newTestConnection("10.0.0.1:50000", "wavesT", proto.NewVersion(1, 5, 0))
+	addr := c.remote.Addr()
+	suggestVersion(t, r, addr)
+
+	require.NoError(t, r.RegisterPeer(addr, c, c.Handshake()))
+	assert.Zero(t, c.closed)
+
+	connections, err := r.Connections()
+	require.NoError(t, err)
+	require.Len(t, connections, 1)
+	assert.Equal(t, PeerConnected, connections[0].State)
+	assert.Equal(t, "node", connections[0].Name)
+
+	// Requests to the peer are sent over the registered connection.
+	connections[0].RequestBlock(proto.NewBlockIDFromSignature([64]byte{1}))
+	require.Len(t, c.sent, 1)
+	assert.IsType(t, &proto.GetBlockMessage{}, c.sent[0])
+	connections[0].RequestBlockIDs([]proto.BlockID{proto.NewBlockIDFromSignature([64]byte{1})})
+	require.Len(t, c.sent, 2)
+	assert.IsType(t, &proto.GetBlockIDsMessage{}, c.sent[1])
+}
+
+func TestRegisterPeerOfOtherNetworkIsHostile(t *testing.T) {
+	r := newTestRegistry(t)
+	c := newTestConnection("10.0.0.1:50000", "wavesW", proto.NewVersion(1, 5, 0))
+	addr := c.remote.Addr()
+
+	require.NoError(t, r.RegisterPeer(addr, c, c.Handshake()))
+	assert.Equal(t, 1, c.closed)
+
+	p, err := r.Peer(addr)
+	require.NoError(t, err)
+	assert.Equal(t, PeerHostile, p.State)
+	connections, err := r.Connections()
+	require.NoError(t, err)
+	assert.Empty(t, connections)
+
+	// The hostile peer is rejected and its connection is closed.
+	c2 := newTestConnection("10.0.0.1:50001", "wavesT", proto.NewVersion(1, 5, 0))
+	require.Error(t, r.RegisterPeer(addr, c2, c2.Handshake()))
+	assert.Equal(t, 1, c2.closed)
+}
+
+func TestUnregisterConnection(t *testing.T) {
+	r := newTestRegistry(t)
+	first := newTestConnection("10.0.0.1:50000", "wavesT", proto.NewVersion(1, 5, 0))
+	second := newTestConnection("10.0.0.1:50001", "wavesT", proto.NewVersion(1, 5, 0))
+	addr := first.remote.Addr()
+	suggestVersion(t, r, addr)
+
+	// The second connection from the same address replaces the first one.
+	require.NoError(t, r.RegisterPeer(addr, first, first.Handshake()))
+	require.NoError(t, r.RegisterPeer(addr, second, second.Handshake()))
+
+	// The end of the replaced connection does not unregister the peer.
+	require.NoError(t, r.UnregisterConnection(addr, first))
+	connections, err := r.Connections()
+	require.NoError(t, err)
+	assert.Len(t, connections, 1)
+
+	// The end of the registered connection does.
+	require.NoError(t, r.UnregisterConnection(addr, second))
+	connections, err = r.Connections()
+	require.NoError(t, err)
+	assert.Empty(t, connections)
+
+	// The connection that was never registered is ignored, even for an unknown address.
+	require.NoError(t, r.UnregisterConnection(netip.MustParseAddr("10.0.0.2"), first))
+}
+
+func TestRegisterPeerWithEmptyAppNameIsHostile(t *testing.T) {
+	r := newTestRegistry(t)
+	c := newTestConnection("10.0.0.1:50000", "", proto.NewVersion(1, 5, 0))
+	addr := c.remote.Addr()
+	suggestVersion(t, r, addr)
+
+	require.NoError(t, r.RegisterPeer(addr, c, c.Handshake()))
+	assert.Equal(t, 1, c.closed)
+	p, err := r.Peer(addr)
+	require.NoError(t, err)
+	assert.Equal(t, PeerHostile, p.State)
+}

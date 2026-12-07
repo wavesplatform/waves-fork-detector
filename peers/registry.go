@@ -14,7 +14,6 @@ import (
 	"github.com/syndtr/goleveldb/leveldb"
 
 	"github.com/wavesplatform/gowaves/pkg/logging"
-	"github.com/wavesplatform/gowaves/pkg/p2p/peer"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 )
 
@@ -33,7 +32,7 @@ type Registry struct {
 	storage  *storage
 
 	mu          sync.Mutex
-	connections map[netip.Addr]peer.Peer
+	connections map[netip.Addr]Connection
 	pending     map[netip.Addr]struct{}
 	seeds       map[netip.Addr]struct{}
 
@@ -59,7 +58,7 @@ func NewRegistry(
 		declared:    ap.Addr(),
 		versions:    newVersions(versions),
 		storage:     s,
-		connections: make(map[netip.Addr]peer.Peer),
+		connections: make(map[netip.Addr]Connection),
 		pending:     make(map[netip.Addr]struct{}),
 		seeds:       make(map[netip.Addr]struct{}),
 		logger:      logger,
@@ -70,7 +69,7 @@ func (r *Registry) Close() error {
 	return r.storage.close()
 }
 
-func (r *Registry) RegisterPeer(addr netip.Addr, np peer.Peer, handshake proto.Handshake) error {
+func (r *Registry) RegisterPeer(addr netip.Addr, np Connection, handshake proto.Handshake) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -78,7 +77,7 @@ func (r *Registry) RegisterPeer(addr netip.Addr, np peer.Peer, handshake proto.H
 	delete(r.pending, addr)
 
 	if !addr.Is4() {
-		_ = np.Close()
+		np.Close()
 		return fmt.Errorf("failed to register peer: not an IPv4 address: '%s'", addr.String())
 	}
 	if addr.Compare(r.declared) == 0 {
@@ -89,13 +88,13 @@ func (r *Registry) RegisterPeer(addr netip.Addr, np peer.Peer, handshake proto.H
 	p, err := r.storage.peer(addr)
 	if err != nil {
 		if !errors.Is(err, leveldb.ErrNotFound) {
-			_ = np.Close()
+			np.Close()
 			return fmt.Errorf("failed to register peer: %w", err)
 		}
 		p = Peer{AddressPort: netip.AddrPortFrom(addr, 0)}
 	}
 	if p.State == PeerHostile {
-		_ = np.Close()
+		np.Close()
 		return fmt.Errorf("peer '%s' already registered as hostile", addr.String())
 	}
 
@@ -105,15 +104,16 @@ func (r *Registry) RegisterPeer(addr netip.Addr, np peer.Peer, handshake proto.H
 		p.LastSeen = now
 		p.Version = np.Handshake().Version
 		p.Name = fmt.Sprintf("%s(%s)", np.Handshake().NodeName, np.Handshake().AppName)
-		_ = np.Close()
+		np.Close()
 		return r.storage.putPeer(p)
 	}
-	if np.Handshake().AppName[len(np.Handshake().AppName)-1] != r.scheme {
+	// The scheme is the last character of the application name, an empty name belongs to no network.
+	if app := np.Handshake().AppName; app == "" || app[len(app)-1] != r.scheme {
 		p.State = PeerHostile
 		p.LastSeen = now
 		p.Version = np.Handshake().Version
 		p.Name = fmt.Sprintf("%s(%s)", np.Handshake().NodeName, np.Handshake().AppName)
-		_ = np.Close()
+		np.Close()
 		return r.storage.putPeer(p)
 	}
 
@@ -148,7 +148,7 @@ func (r *Registry) UpdatePeerScore(addr netip.Addr, score *big.Int) error {
 	return r.storage.putPeer(p)
 }
 
-func (r *Registry) checkPort(addr netip.Addr, np peer.Peer, handshake proto.Handshake) (uint16, error) {
+func (r *Registry) checkPort(addr netip.Addr, np Connection, handshake proto.Handshake) (uint16, error) {
 	port := uint16(0)
 	if !handshake.DeclaredAddr.Empty() {
 		ha, pErr := netip.ParseAddrPort(handshake.DeclaredAddr.String())
@@ -157,11 +157,11 @@ func (r *Registry) checkPort(addr netip.Addr, np peer.Peer, handshake proto.Hand
 		}
 		port = ha.Port()
 		if ha.Addr().IsLoopback() {
-			_ = np.Close()
+			np.Close()
 			return 0, fmt.Errorf("failed to regiester peer: declared address is loopback: '%s'", ha.String())
 		}
 		if !ha.Addr().Is4() {
-			_ = np.Close()
+			np.Close()
 			return 0, fmt.Errorf("failed to register peer: declared address is not IPv4: '%s'", ha.String())
 		}
 		if ha.Addr().Compare(addr) != 0 {
@@ -177,6 +177,23 @@ func (r *Registry) UnregisterPeer(addr netip.Addr) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	return r.unregisterPeer(addr)
+}
+
+// UnregisterConnection unregisters the peer on the given address only if the given connection is the registered
+// connection of the peer. The connection that failed the registration or was replaced by another connection from
+// the same address does not affect the peer.
+func (r *Registry) UnregisterConnection(addr netip.Addr, c Connection) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if registered, ok := r.connections[addr]; !ok || registered != c {
+		return nil
+	}
+	return r.unregisterPeer(addr)
+}
+
+func (r *Registry) unregisterPeer(addr netip.Addr) error {
 	p, err := r.storage.peer(addr)
 	if err != nil {
 		if errors.Is(err, leveldb.ErrNotFound) {
@@ -459,14 +476,6 @@ func (r *Registry) TakeAvailableAddresses() ([]netip.AddrPort, error) {
 		r.pending[p.AddressPort.Addr()] = struct{}{}
 	}
 	return addresses, nil
-}
-
-func (r *Registry) Broadcast(msg proto.Message) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, p := range r.connections {
-		p.SendMessage(msg)
-	}
 }
 
 type versions []proto.Version

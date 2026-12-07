@@ -10,9 +10,20 @@ import (
 
 	"github.com/wavesplatform/gowaves/pkg/crypto"
 
-	"github.com/wavesplatform/gowaves/pkg/p2p/peer"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 )
+
+// Connection is an established connection to a peer.
+type Connection interface {
+	// Send queues the message for sending to the peer, it does not block.
+	Send(msg proto.Message)
+	// Handshake returns the handshake received from the peer.
+	Handshake() proto.Handshake
+	// RemoteAddrPort returns the address of the peer.
+	RemoteAddrPort() netip.AddrPort
+	// Close asks to close the connection, it does not block and can be called many times.
+	Close()
+}
 
 type HistoryRequester interface {
 	ID() netip.Addr
@@ -29,7 +40,7 @@ type Peer struct {
 	NextAttempt time.Time      `json:"next_attempt"`
 	Score       *big.Int       `json:"score"`
 	LastSeen    time.Time      `json:"last_seen"`
-	p           peer.Peer
+	p           Connection
 	logger      *slog.Logger
 }
 
@@ -65,7 +76,7 @@ func (p *Peer) log() *slog.Logger {
 func (p *Peer) Send(msg proto.Message) {
 	if p.p != nil {
 		p.log().Debug("Sending message")
-		p.p.SendMessage(msg)
+		p.p.Send(msg)
 	}
 }
 
@@ -78,14 +89,14 @@ func (p *Peer) RequestBlockIDs(ids []proto.BlockID) {
 		}
 		p.log().Debug("Requesting signatures for signatures range",
 			slog.String("first", sigs[0].ShortString()), slog.String("last", sigs[len(sigs)-1].ShortString()))
-		p.p.SendMessage(&proto.GetSignaturesMessage{Signatures: sigs})
+		p.p.Send(&proto.GetSignaturesMessage{Signatures: sigs})
 	} else {
 		p.log().Debug("Requesting blocks IDs for IDs range",
 			slog.String("first", ids[0].ShortString()), slog.String("last", ids[len(ids)-1].ShortString()))
-		p.p.SendMessage(&proto.GetBlockIDsMessage{Blocks: ids})
+		p.p.Send(&proto.GetBlockIDsMessage{Blocks: ids})
 	}
 }
 
 func (p *Peer) RequestBlock(id proto.BlockID) {
-	p.p.SendMessage(&proto.GetBlockMessage{BlockID: id})
+	p.p.Send(&proto.GetBlockMessage{BlockID: id})
 }
