@@ -94,7 +94,7 @@ func (r *Respawn) pruneStalePeers() {
 		return
 	}
 	if n > 0 {
-		r.logger.Info("Stale peers removed", slog.Int("count", n))
+		r.logger.Info("Stale peers and addresses removed", slog.Int("count", n))
 	}
 }
 
@@ -108,9 +108,9 @@ func (r *Respawn) establishConnections(addresses []netip.AddrPort) {
 			}
 			r.logger.Debug("Failed to establish outbound connection", slog.String("address", ap.String()),
 				logging.Error(cErr))
-			if urErr := r.reg.UnregisterPeer(ap.Addr()); urErr != nil {
-				r.logger.Warn("Failed to unregister peer on connection failure", slog.String("address", ap.String()),
-					logging.Error(urErr))
+			if faErr := r.reg.FailAttempt(ap); faErr != nil {
+				r.logger.Warn("Failed to record connection failure", slog.String("address", ap.String()),
+					logging.Error(faErr))
 			}
 		})
 	}

@@ -1,6 +1,7 @@
 package peers
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math/big"
@@ -9,8 +10,9 @@ import (
 	"time"
 
 	"github.com/wavesplatform/gowaves/pkg/crypto"
-
 	"github.com/wavesplatform/gowaves/pkg/proto"
+
+	"github.com/alexeykiselev/waves-fork-detector/peerid"
 )
 
 // Connection is an established connection to a peer.
@@ -19,29 +21,58 @@ type Connection interface {
 	Send(msg proto.Message)
 	// Handshake returns the handshake received from the peer.
 	Handshake() proto.Handshake
-	// RemoteAddrPort returns the address of the peer.
+	// RemoteAddrPort returns the address of the peer. For an outgoing connection it is the address
+	// the connection was established to.
 	RemoteAddrPort() netip.AddrPort
+	// Outgoing reports whether the connection was established by Fork Detector.
+	Outgoing() bool
 	// Close asks to close the connection, it does not block and can be called many times.
 	Close()
 }
 
+// ConnectionID returns the ID of the peer on the other side of the connection.
+func ConnectionID(c Connection) peerid.ID {
+	return peerid.New(c.RemoteAddrPort().Addr(), c.Handshake().NodeNonce)
+}
+
 type HistoryRequester interface {
-	ID() netip.Addr
+	ID() peerid.ID
 	RequestBlockIDs(ids []proto.BlockID)
 	RequestBlock(id proto.BlockID)
 }
 
+// Address is a known network address of a node, the place to establish a connection to.
+type Address struct {
+	AddressPort netip.AddrPort `json:"address"`
+	Version     proto.Version  `json:"version"` // The version to use in the next connection attempt.
+	State       State          `json:"state"`
+	NextAttempt time.Time      `json:"next_attempt"`
+	LastSeen    time.Time      `json:"last_seen"`
+}
+
+// Peer is a node that sent its handshake at least once. A peer is identified by its IP address and the nonce
+// from the handshake, see ID.
 type Peer struct {
+	// AddressPort is the IP address of the peer and the port from its declared address. The port is zero if
+	// the peer declared no address.
 	AddressPort netip.AddrPort `json:"address"`
 	Nonce       uint64         `json:"nonce"`
 	Name        string         `json:"name"`
 	Version     proto.Version  `json:"version"`
 	State       State          `json:"state"`
-	NextAttempt time.Time      `json:"next_attempt"`
 	Score       *big.Int       `json:"score"`
 	LastSeen    time.Time      `json:"last_seen"`
 	p           Connection
 	logger      *slog.Logger
+}
+
+// MarshalJSON adds the ID of the peer to its JSON representation.
+func (p *Peer) MarshalJSON() ([]byte, error) {
+	type plain Peer
+	return json.Marshal(struct {
+		ID peerid.ID `json:"id"`
+		*plain
+	}{ID: p.ID(), plain: (*plain)(p)})
 }
 
 func (p *Peer) String() string {
@@ -49,12 +80,13 @@ func (p *Peer) String() string {
 	if sc == nil {
 		sc = big.NewInt(0)
 	}
-	return fmt.Sprintf("%s-%d '%s' v%s (%s; %s; %s)", p.AddressPort.String(), p.Nonce, p.Name, p.Version, p.State,
-		p.NextAttempt.Format(time.RFC3339), sc.String())
+	return fmt.Sprintf("%s-%d '%s' v%s (%s; %s)", p.AddressPort.String(), p.Nonce, p.Name, p.Version, p.State,
+		sc.String())
 }
 
-func (p *Peer) ID() netip.Addr {
-	return p.AddressPort.Addr()
+// ID returns the identifier of the peer.
+func (p *Peer) ID() peerid.ID {
+	return peerid.New(p.AddressPort.Addr(), p.Nonce)
 }
 
 func (p *Peer) TCPAddr() *net.TCPAddr {

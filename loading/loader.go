@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"math/big"
 	rand2 "math/rand/v2"
-	"net/netip"
 	"time"
 
 	"github.com/rhansen/go-kairos/kairos"
@@ -14,6 +13,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/alexeykiselev/waves-fork-detector/chains"
+	"github.com/alexeykiselev/waves-fork-detector/peerid"
 	"github.com/alexeykiselev/waves-fork-detector/peers"
 )
 
@@ -32,12 +32,12 @@ const (
 )
 
 type IDsPackage struct {
-	Peer netip.Addr
+	Peer peerid.ID
 	IDs  []proto.BlockID
 }
 
 type BlockPackage struct {
-	Peer  netip.Addr
+	Peer  peerid.ID
 	Block *proto.Block
 }
 
@@ -47,34 +47,34 @@ type Reporter interface {
 }
 
 type failureCounter struct {
-	m map[netip.Addr]int
+	m map[peerid.ID]int
 }
 
-func (fc *failureCounter) inc(addr netip.Addr) {
+func (fc *failureCounter) inc(peer peerid.ID) {
 	if fc.m == nil {
-		fc.m = make(map[netip.Addr]int)
+		fc.m = make(map[peerid.ID]int)
 	}
-	if _, ok := fc.m[addr]; !ok {
-		fc.m[addr] = 0
+	if _, ok := fc.m[peer]; !ok {
+		fc.m[peer] = 0
 	}
-	fc.m[addr]++
+	fc.m[peer]++
 }
 
-func (fc *failureCounter) count(addr netip.Addr) int {
+func (fc *failureCounter) count(peer peerid.ID) int {
 	if fc.m == nil {
 		return 0
 	}
-	if c, ok := fc.m[addr]; ok {
+	if c, ok := fc.m[peer]; ok {
 		return c
 	}
 	return 0
 }
 
-func (fc *failureCounter) reset(addr netip.Addr) {
+func (fc *failureCounter) reset(peer peerid.ID) {
 	if fc.m == nil {
-		fc.m = make(map[netip.Addr]int)
+		fc.m = make(map[peerid.ID]int)
 	}
-	fc.m[addr] = 0
+	fc.m[peer] = 0
 }
 
 type Loader struct {
@@ -206,10 +206,10 @@ func (l *Loader) sync() {
 	lagging := make([]peers.Peer, 0, len(connections))
 	for _, cp := range connections {
 		if cp.Score == nil {
-			l.logger.Debug("Peer has no score", slog.String("peer", cp.AddressPort.Addr().String()))
+			l.logger.Debug("Peer has no score", slog.String("peer", cp.ID().String()))
 			continue // For this peer broadcast score is unknown, skip it.
 		}
-		score, lsErr := l.linkage.LeashScore(cp.AddressPort.Addr())
+		score, lsErr := l.linkage.LeashScore(cp.ID())
 		if lsErr != nil {
 			l.logger.Warn("Failed to get peers score", logging.Error(lsErr))
 			continue

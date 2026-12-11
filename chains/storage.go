@@ -13,6 +13,8 @@ import (
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/util"
 	"github.com/wavesplatform/gowaves/pkg/proto"
+
+	"github.com/alexeykiselev/waves-fork-detector/peerid"
 )
 
 const (
@@ -391,48 +393,109 @@ func (s *storage) fastBackwardFarthest(sn *leveldb.Snapshot, farthest link, othe
 	return farthest, nil
 }
 
-func (s *storage) leash(addr netip.Addr) (proto.BlockID, error) {
+func (s *storage) leash(peer peerid.ID) (proto.BlockID, error) {
 	sn, err := s.db.GetSnapshot()
 	if err != nil {
 		return proto.BlockID{}, fmt.Errorf("failed to get leash: %w", err)
 	}
 	defer sn.Release()
-	return s.getLeash(sn, addr)
+	return s.getLeash(sn, peer)
 }
 
-func (s *storage) updateLeash(addr netip.Addr, id proto.BlockID) error {
+func (s *storage) updateLeash(peer peerid.ID, id proto.BlockID) error {
 	batch := new(leveldb.Batch)
-	s.putLeash(batch, addr, id)
+	s.putLeash(batch, peer, id)
 	if err := s.db.Write(batch, nil); err != nil {
 		return fmt.Errorf("failed to update leash: %w", err)
 	}
 	return nil
 }
 
+// moveLeash atomically gives the leash of one peer to another.
+func (s *storage) moveLeash(from, to peerid.ID, id proto.BlockID) error {
+	batch := new(leveldb.Batch)
+	batch.Delete(leashKeyBytes(from))
+	s.putLeash(batch, to, id)
+	if err := s.db.Write(batch, nil); err != nil {
+		return fmt.Errorf("failed to move leash: %w", err)
+	}
+	return nil
+}
+
+// leashes returns all leashes ordered by peer ID, so the leashes of the peers on the same address go together.
 func (s *storage) leashes() ([]Leash, error) {
+	return s.leashesByPrefix([]byte{leashPrefix})
+}
+
+// leashesOnAddr returns the leashes of all peers on the given address.
+func (s *storage) leashesOnAddr(addr netip.Addr) ([]Leash, error) {
+	return s.leashesByPrefix(leashAddrPrefix(addr))
+}
+
+func (s *storage) leashesByPrefix(prefix []byte) ([]Leash, error) {
 	sn, err := s.db.GetSnapshot()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get leashes: %w", err)
 	}
 	defer sn.Release()
 	r := make([]Leash, 0)
-	rng := &util.Range{
-		Start: addrKeyBytes(netip.AddrFrom4([...]byte{0x00, 0x00, 0x00, 0x00})),
-		Limit: addrKeyBytes(netip.AddrFrom16([...]byte{
-			0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-		})),
-	}
-	it := sn.NewIterator(rng, nil)
+	it := sn.NewIterator(util.BytesPrefix(prefix), nil)
 	defer it.Release()
 	for it.First(); it.Valid(); it.Next() {
-		addr := addrKeyFromBytes(it.Key())
+		peer, kErr := leashKeyToPeer(it.Key())
+		if kErr != nil {
+			return nil, fmt.Errorf("failed to get leashes: %w", kErr)
+		}
 		id, idErr := proto.NewBlockIDFromBytes(it.Value())
 		if idErr != nil {
 			return nil, fmt.Errorf("failed to get leashes: %w", idErr)
 		}
-		r = append(r, Leash{Addr: addr, BlockID: id})
+		r = append(r, Leash{Peer: peer, BlockID: id})
+	}
+	if err = it.Error(); err != nil {
+		return nil, fmt.Errorf("failed to get leashes: %w", err)
 	}
 	return r, nil
+}
+
+// migrateLeashes converts the leashes stored by previous versions to the current format. Previously, a leash was
+// keyed by IPv4 address of the peer, now the key is the peer ID: the address and the nonce. The nonce of the owner
+// of an old leash is unknown, so the leash is given to the peer with zero nonce on the same address. The first
+// peer connected from the address inherits it, see Linkage.InheritLeash.
+// Leashes with keys of any other unknown size are removed.
+func (s *storage) migrateLeashes() (int, error) {
+	sn, err := s.db.GetSnapshot()
+	if err != nil {
+		return 0, fmt.Errorf("failed to migrate leashes: %w", err)
+	}
+	defer sn.Release()
+	batch := new(leveldb.Batch)
+	migrated := 0
+	it := sn.NewIterator(util.BytesPrefix([]byte{leashPrefix}), nil)
+	defer it.Release()
+	for it.First(); it.Valid(); it.Next() {
+		key := it.Key()
+		switch len(key) {
+		case prefixSize + peerid.Size: // Current format.
+		case legacyLeashKeySize:
+			addr := netip.AddrFrom4([4]byte(key[prefixSize:]))
+			batch.Put(leashKeyBytes(peerid.New(addr, 0)), bytes.Clone(it.Value()))
+			batch.Delete(bytes.Clone(key))
+			migrated++
+		default:
+			batch.Delete(bytes.Clone(key))
+		}
+	}
+	if err = it.Error(); err != nil {
+		return 0, fmt.Errorf("failed to migrate leashes: %w", err)
+	}
+	if batch.Len() == 0 {
+		return 0, nil
+	}
+	if err = s.db.Write(batch, nil); err != nil {
+		return 0, fmt.Errorf("failed to migrate leashes: %w", err)
+	}
+	return migrated, nil
 }
 
 func (s *storage) heads() ([]Head, error) {
@@ -596,23 +659,23 @@ func (s *storage) getLinkByID(sn *leveldb.Snapshot, id proto.BlockID) (link, err
 	return s.getLink(sn, n)
 }
 
-func (s *storage) getLeash(sn *leveldb.Snapshot, addr netip.Addr) (proto.BlockID, error) {
-	v, err := sn.Get(addrKeyBytes(addr), nil)
+func (s *storage) getLeash(sn *leveldb.Snapshot, peer peerid.ID) (proto.BlockID, error) {
+	v, err := sn.Get(leashKeyBytes(peer), nil)
 	if err != nil {
-		return proto.BlockID{}, fmt.Errorf("failed to get leash for '%s': %w", addr.String(), err)
+		return proto.BlockID{}, fmt.Errorf("failed to get leash for '%s': %w", peer.String(), err)
 	}
 	if l := len(v); l != digestSize && l != signatureSize {
-		return proto.BlockID{}, fmt.Errorf("invalid size %d of leash for '%s'", l, addr.String())
+		return proto.BlockID{}, fmt.Errorf("invalid size %d of leash for '%s'", l, peer.String())
 	}
 	id, err := proto.NewBlockIDFromBytes(v)
 	if err != nil {
-		return proto.BlockID{}, fmt.Errorf("failed to get leash for '%s': %w", addr.String(), err)
+		return proto.BlockID{}, fmt.Errorf("failed to get leash for '%s': %w", peer.String(), err)
 	}
 	return id, nil
 }
 
-func (s *storage) putLeash(batch *leveldb.Batch, addr netip.Addr, id proto.BlockID) {
-	batch.Put(addrKeyBytes(addr), id.Bytes())
+func (s *storage) putLeash(batch *leveldb.Batch, peer peerid.ID, id proto.BlockID) {
+	batch.Put(leashKeyBytes(peer), id.Bytes())
 }
 
 func (s *storage) putHead(sn *leveldb.Snapshot, batch *leveldb.Batch, blockNum, parentNum uint64) error {

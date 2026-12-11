@@ -67,13 +67,8 @@ func (m *ConnectionManager) Accept(ctx context.Context, conn net.Conn) error {
 		_ = conn.Close()
 		return fmt.Errorf("failed to handle incoming connection: %w", err)
 	}
-	ap = unmap(ap)
-	ver, err := m.vp.SuggestVersion(ap.Addr())
-	if err != nil {
-		_ = conn.Close()
-		return err
-	}
-	return m.serve(ctx, conn, ap, ver, true)
+	// The version of the handshake is selected later by the version of the peer.
+	return m.serve(ctx, conn, unmap(ap), proto.Version{}, true)
 }
 
 // Connect establishes and serves the outgoing connection. It returns when the connection is over, the error is
@@ -85,7 +80,7 @@ func (m *ConnectionManager) Connect(ctx context.Context, addr proto.TCPAddr) err
 		return err
 	}
 	ap = unmap(ap)
-	ver, err := m.vp.SuggestVersion(ap.Addr())
+	ver, err := m.vp.SuggestVersion(ap)
 	if err != nil {
 		return err
 	}
@@ -108,7 +103,7 @@ func (m *ConnectionManager) serve(
 		DeclaredAddr: proto.HandshakeTCPAddr(m.declared),
 		Timestamp:    proto.NewTimestampFromTime(time.Now()),
 	}
-	c := newConnection(ctx, remote, incoming, handshake, m.events, m.logger, m.ndl)
+	c := newConnection(ctx, remote, incoming, handshake, m.vp.ReplyVersion, m.events, m.logger, m.ndl)
 	conf := m.conf.WithHandler(c).WithSlogAttribute(slog.String("peer", remote.String()))
 	s, err := m.net.NewSession(ctx, conn, conf)
 	if err != nil {

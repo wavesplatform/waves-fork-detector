@@ -15,6 +15,8 @@ import (
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/wavesplatform/gowaves/pkg/logging"
 	"github.com/wavesplatform/gowaves/pkg/proto"
+
+	"github.com/alexeykiselev/waves-fork-detector/peerid"
 )
 
 const (
@@ -27,16 +29,16 @@ var (
 )
 
 type Leasher interface {
-	Leash(addr netip.Addr) (proto.BlockID, error)
-	MoveLeash(id proto.BlockID, addr netip.Addr) error
+	Leash(peer peerid.ID) (proto.BlockID, error)
+	MoveLeash(id proto.BlockID, peer peerid.ID) error
 }
 
 type HistoryProvider interface {
 	Leasher
-	LCB(addr netip.Addr) (proto.BlockID, error)
+	LCB(peer peerid.ID) (proto.BlockID, error)
 	HasBlock(id proto.BlockID) (bool, error)
 	LastIDs(id proto.BlockID, count int) ([]proto.BlockID, error)
-	PutBlock(block *proto.Block, addr netip.Addr) error
+	PutBlock(block *proto.Block, peer peerid.ID) error
 }
 
 type Linkage struct {
@@ -57,6 +59,13 @@ func NewLinkage(path string, scheme proto.Scheme, genesis proto.Block, logger *s
 	if iniErr := st.initialize(genesis); iniErr != nil {
 		return nil, fmt.Errorf("failed to initialize Linkage: %w", iniErr)
 	}
+	migrated, err := st.migrateLeashes()
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize Linkage: %w", err)
+	}
+	if migrated > 0 {
+		logger.Info("Leashes converted to the new storage format", slog.Int("count", migrated))
+	}
 	return &Linkage{
 		scheme:  scheme,
 		genesis: genesis.BlockID(),
@@ -73,7 +82,7 @@ func (l *Linkage) Close() {
 	}
 }
 
-func (l *Linkage) PutBlock(block *proto.Block, addr netip.Addr) error {
+func (l *Linkage) PutBlock(block *proto.Block, peer peerid.ID) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -82,7 +91,7 @@ func (l *Linkage) PutBlock(block *proto.Block, addr netip.Addr) error {
 		return err
 	}
 	if ok {
-		if ulErr := l.st.updateLeash(addr, block.BlockID()); ulErr != nil {
+		if ulErr := l.st.updateLeash(peer, block.BlockID()); ulErr != nil {
 			return ulErr
 		}
 		return nil
@@ -97,13 +106,13 @@ func (l *Linkage) PutBlock(block *proto.Block, addr netip.Addr) error {
 	if insErr := l.st.putProtoBlock(block); insErr != nil {
 		return insErr
 	}
-	if ulErr := l.st.updateLeash(addr, block.BlockID()); ulErr != nil {
+	if ulErr := l.st.updateLeash(peer, block.BlockID()); ulErr != nil {
 		return ulErr
 	}
 	return nil
 }
 
-func (l *Linkage) PutMicroBlock(inv *proto.MicroBlockInv, addr netip.Addr) error {
+func (l *Linkage) PutMicroBlock(inv *proto.MicroBlockInv, peer peerid.ID) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -112,7 +121,7 @@ func (l *Linkage) PutMicroBlock(inv *proto.MicroBlockInv, addr netip.Addr) error
 		return err
 	}
 	if ok {
-		if ulErr := l.st.updateLeash(addr, inv.TotalBlockID); ulErr != nil {
+		if ulErr := l.st.updateLeash(peer, inv.TotalBlockID); ulErr != nil {
 			return ulErr
 		}
 		return nil
@@ -127,17 +136,17 @@ func (l *Linkage) PutMicroBlock(inv *proto.MicroBlockInv, addr netip.Addr) error
 	if insErr := l.st.putMicroBlock(inv); insErr != nil {
 		return insErr
 	}
-	if ulErr := l.st.updateLeash(addr, inv.TotalBlockID); ulErr != nil {
+	if ulErr := l.st.updateLeash(peer, inv.TotalBlockID); ulErr != nil {
 		return ulErr
 	}
 	return nil
 }
 
-func (l *Linkage) HasLeash(addr netip.Addr) (bool, error) {
+func (l *Linkage) HasLeash(peer peerid.ID) (bool, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
-	_, err := l.st.leash(addr)
+	_, err := l.st.leash(peer)
 	if err != nil {
 		if errors.Is(err, leveldb.ErrNotFound) {
 			return false, nil
@@ -148,11 +157,11 @@ func (l *Linkage) HasLeash(addr netip.Addr) (bool, error) {
 }
 
 // Leash return the block ID the peer is leashed to. For an unleashed peer the genesis block ID is returned.
-func (l *Linkage) Leash(addr netip.Addr) (proto.BlockID, error) {
+func (l *Linkage) Leash(peer peerid.ID) (proto.BlockID, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
-	lsh, err := l.st.leash(addr)
+	lsh, err := l.st.leash(peer)
 	if err != nil {
 		if errors.Is(err, leveldb.ErrNotFound) {
 			return l.genesis, nil // Return genesis block ID in case of no leash for the peer.
@@ -164,11 +173,11 @@ func (l *Linkage) Leash(addr netip.Addr) (proto.BlockID, error) {
 
 // LeashScore returns the score of the peer's leash. For an unleashed peer the score of genesis block is returned.
 // Error indicates a general storage failure.
-func (l *Linkage) LeashScore(addr netip.Addr) (*proto.Score, error) {
+func (l *Linkage) LeashScore(peer peerid.ID) (*proto.Score, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
-	id, err := l.st.leash(addr)
+	id, err := l.st.leash(peer)
 	if err != nil {
 		if errors.Is(err, leveldb.ErrNotFound) {
 			id = l.genesis
@@ -218,11 +227,11 @@ func (l *Linkage) Block(id proto.BlockID) (Block, error) {
 	return l.block(id)
 }
 
-func (l *Linkage) MoveLeash(id proto.BlockID, addr netip.Addr) error {
+func (l *Linkage) MoveLeash(id proto.BlockID, peer peerid.ID) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	return l.st.updateLeash(addr, id)
+	return l.st.updateLeash(peer, id)
 }
 
 func (l *Linkage) Leashes() ([]Leash, error) {
@@ -257,7 +266,7 @@ func (l *Linkage) LogInitialStats() {
 	}
 	l.logger.Info("Leashes in storage", slog.Int("count", len(leashes)))
 	for _, lsh := range leashes {
-		l.logger.Info("Leash", slog.String("peer", lsh.Addr.String()), slog.String("block", lsh.BlockID.String()))
+		l.logger.Info("Leash", slog.String("peer", lsh.Peer.String()), slog.String("block", lsh.BlockID.String()))
 	}
 }
 
@@ -265,7 +274,7 @@ func (l *Linkage) Stats() (Stats, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
-	forks, err := l.forks(nil)
+	forks, err := l.forks(LookupPeers{})
 	if err != nil {
 		return Stats{}, fmt.Errorf("failed to get stats: %w", err)
 	}
@@ -281,7 +290,7 @@ func (l *Linkage) Stats() (Stats, error) {
 }
 
 // LCB returns the last common block with the longest chain. For the unleashed peer the genesis block ID is returned.
-func (l *Linkage) LCB(peer netip.Addr) (proto.BlockID, error) {
+func (l *Linkage) LCB(peer peerid.ID) (proto.BlockID, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
@@ -296,9 +305,9 @@ func (l *Linkage) LCB(peer netip.Addr) (proto.BlockID, error) {
 	if err != nil {
 		return proto.BlockID{}, fmt.Errorf("failed to get last common block of '%s': %w", peer.String(), err)
 	}
-	m := make(map[proto.BlockID][]netip.Addr)
+	m := make(map[proto.BlockID][]peerid.ID)
 	for _, lsh := range leashes {
-		m[lsh.BlockID] = append(m[lsh.BlockID], lsh.Addr)
+		m[lsh.BlockID] = append(m[lsh.BlockID], lsh.Peer)
 	}
 	score := big.NewInt(0)
 	peers := 0
@@ -331,7 +340,86 @@ func (l *Linkage) LCB(peer netip.Addr) (proto.BlockID, error) {
 	return lca, nil
 }
 
-type LookupPeers map[netip.Addr]struct{}
+// LookupPeers is the filter of peers. A peer passes the filter if its ID or its address is in the filter.
+// So, an address selects all peers on it. The empty filter passes every peer.
+type LookupPeers struct {
+	IDs   map[peerid.ID]struct{}
+	Addrs map[netip.Addr]struct{}
+}
+
+// IsEmpty reports whether the filter passes every peer.
+func (p LookupPeers) IsEmpty() bool {
+	return len(p.IDs) == 0 && len(p.Addrs) == 0
+}
+
+// Match reports whether the peer passes the filter.
+func (p LookupPeers) Match(peer peerid.ID) bool {
+	if p.IsEmpty() {
+		return true
+	}
+	if _, ok := p.IDs[peer]; ok {
+		return true
+	}
+	_, ok := p.Addrs[peer.Addr]
+	return ok
+}
+
+// LeashedPeers returns the peers on the given address that have leashes.
+func (l *Linkage) LeashedPeers(addr netip.Addr) ([]peerid.ID, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	leashes, err := l.st.leashesOnAddr(addr)
+	if err != nil {
+		return nil, err
+	}
+	r := make([]peerid.ID, len(leashes))
+	for i, lsh := range leashes {
+		r[i] = lsh.Peer
+	}
+	return r, nil
+}
+
+// InheritLeash gives a leash to the peer that has no leash yet. The peer takes over the leash of another peer on
+// the same address that is not in the set of connected peers. The nonce of a node changes on its restart, so
+// the node returns as a new peer, and this way it continues from the block it was leashed to instead of starting
+// from the genesis block. If there are many such leashes, the one on the block with the biggest score is taken.
+// The function reports whether a leash was inherited.
+func (l *Linkage) InheritLeash(peer peerid.ID, connected map[peerid.ID]struct{}) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	leashes, err := l.st.leashesOnAddr(peer.Addr)
+	if err != nil {
+		return false, fmt.Errorf("failed to inherit leash for '%s': %w", peer.String(), err)
+	}
+	var (
+		best      Leash
+		bestScore *big.Int
+	)
+	for _, lsh := range leashes {
+		if lsh.Peer == peer {
+			return false, nil // The peer already has a leash.
+		}
+		if _, ok := connected[lsh.Peer]; ok {
+			continue // The leash belongs to another connected peer on the same address.
+		}
+		b, blErr := l.st.block(lsh.BlockID)
+		if blErr != nil {
+			return false, fmt.Errorf("failed to inherit leash for '%s': %w", peer.String(), blErr)
+		}
+		if bestScore == nil || b.Score.Cmp(bestScore) > 0 {
+			best, bestScore = lsh, b.Score
+		}
+	}
+	if bestScore == nil {
+		return false, nil
+	}
+	if mvErr := l.st.moveLeash(best.Peer, peer, best.BlockID); mvErr != nil {
+		return false, fmt.Errorf("failed to inherit leash for '%s': %w", peer.String(), mvErr)
+	}
+	return true, nil
+}
 
 func (l *Linkage) Forks(peers LookupPeers) ([]Fork, error) {
 	l.mu.RLock()
@@ -340,7 +428,7 @@ func (l *Linkage) Forks(peers LookupPeers) ([]Fork, error) {
 	return l.forks(peers)
 }
 
-func (l *Linkage) Fork(peer netip.Addr) (Fork, error) {
+func (l *Linkage) Fork(peer peerid.ID) (Fork, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
@@ -348,9 +436,9 @@ func (l *Linkage) Fork(peer netip.Addr) (Fork, error) {
 	if err != nil {
 		return Fork{}, fmt.Errorf("failed to get fork of '%s': %w", peer.String(), err)
 	}
-	m := make(map[proto.BlockID][]netip.Addr)
+	m := make(map[proto.BlockID][]peerid.ID)
 	for _, lsh := range leashes {
-		m[lsh.BlockID] = append(m[lsh.BlockID], lsh.Addr)
+		m[lsh.BlockID] = append(m[lsh.BlockID], lsh.Peer)
 	}
 	score := big.NewInt(0)
 	peers := 0
@@ -499,12 +587,12 @@ func (l *Linkage) forks(peers LookupPeers) ([]Fork, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get forks: %w", err)
 	}
-	m := make(map[proto.BlockID][]netip.Addr)
+	m := make(map[proto.BlockID][]peerid.ID)
 	for _, lsh := range leashes {
-		if _, ok := peers[lsh.Addr]; len(peers) > 0 && !ok {
-			continue // Skip leash if the peer is not in the map, but only for non-empty peers.
+		if !peers.Match(lsh.Peer) {
+			continue // Skip leash if the peer does not pass the filter.
 		}
-		m[lsh.BlockID] = append(m[lsh.BlockID], lsh.Addr)
+		m[lsh.BlockID] = append(m[lsh.BlockID], lsh.Peer)
 	}
 	r := make([]Fork, 0, len(m))
 	for k, v := range m {
@@ -525,6 +613,9 @@ func (l *Linkage) forks(peers LookupPeers) ([]Fork, error) {
 			Length:          int(b.Height), // Initially length of the fork is the height of the head block.
 		}
 		r = append(r, frk)
+	}
+	if len(r) == 0 {
+		return r, nil // No leashes pass the filter.
 	}
 	sort.Sort(byScoreAndPeersDesc(r))
 

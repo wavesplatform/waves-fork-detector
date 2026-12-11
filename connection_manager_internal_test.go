@@ -21,8 +21,13 @@ const testTimeout = 5 * time.Second
 
 type testVersionProvider struct{}
 
-func (testVersionProvider) SuggestVersion(netip.Addr) (proto.Version, error) {
+func (testVersionProvider) SuggestVersion(netip.AddrPort) (proto.Version, error) {
 	return proto.NewVersion(1, 5, 0), nil
+}
+
+// ReplyVersion mirrors major and minor numbers of the remote version.
+func (testVersionProvider) ReplyVersion(remote proto.Version) proto.Version {
+	return proto.NewVersion(remote.Major(), remote.Minor(), 0)
 }
 
 type testNode struct {
@@ -106,6 +111,9 @@ func TestConnectionLifecycle(t *testing.T) {
 	assert.Equal(t, uint64(1), sc.Handshake().NodeNonce)
 	assert.Equal(t, "wavesT", sc.Handshake().AppName)
 	assert.Equal(t, proto.NewVersion(1, 5, 0), sc.Handshake().Version)
+	assert.Equal(t, proto.NewVersion(1, 5, 0), cc.Handshake().Version, "reply with the version of the client")
+	assert.True(t, cc.Outgoing())
+	assert.False(t, sc.Outgoing())
 	assert.True(t, sc.RemoteAddrPort().Addr().Is4())
 
 	// The message that is not handled by Fork Detector is discarded, the next one is delivered.

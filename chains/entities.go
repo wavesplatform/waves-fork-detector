@@ -3,10 +3,11 @@ package chains
 import (
 	"fmt"
 	"math/big"
-	"net/netip"
 	"time"
 
 	"github.com/wavesplatform/gowaves/pkg/proto"
+
+	"github.com/alexeykiselev/waves-fork-detector/peerid"
 )
 
 type Block struct {
@@ -28,7 +29,7 @@ func (h *Head) String() string {
 }
 
 type Leash struct {
-	Addr    netip.Addr
+	Peer    peerid.ID
 	BlockID proto.BlockID
 }
 
@@ -45,7 +46,7 @@ type Fork struct {
 	HeadHeight      uint32             `json:"head_height"`       // The height of the last block of the fork.
 	Score           *big.Int           `json:"score"`             // The score of the fork.
 	PeersCount      int                `json:"peers_count"`       // The number of peers that seen the fork.
-	Peers           []netip.Addr       `json:"peers"`             // Peers that seen on the fork.
+	Peers           []peerid.ID        `json:"peers"`             // Peers that seen on the fork.
 	LastCommonBlock proto.BlockID      `json:"last_common_block"` // The last common block with the longest fork.
 	Length          int                `json:"length"`            // The number of blocks since the last common block.
 }

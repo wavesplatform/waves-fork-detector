@@ -33,9 +33,12 @@ type connection struct {
 	remote   netip.AddrPort
 	incoming bool
 	local    proto.Handshake // Handshake of Fork Detector to send to the peer.
-	events   chan<- networkEvent
-	logger   *slog.Logger
-	ndl      *slog.Logger // Network data logger.
+	// replyVersion selects the version of the handshake of Fork Detector by the version of the peer, it is used
+	// on incoming connections only.
+	replyVersion func(proto.Version) proto.Version
+	events       chan<- networkEvent
+	logger       *slog.Logger
+	ndl          *slog.Logger // Network data logger.
 
 	sendCh    chan []byte
 	closeOnce sync.Once
@@ -48,20 +51,26 @@ type connection struct {
 }
 
 func newConnection(
-	ctx context.Context, remote netip.AddrPort, incoming bool, local proto.Handshake, events chan<- networkEvent,
-	logger, ndl *slog.Logger,
+	ctx context.Context, remote netip.AddrPort, incoming bool, local proto.Handshake,
+	replyVersion func(proto.Version) proto.Version, events chan<- networkEvent, logger, ndl *slog.Logger,
 ) *connection {
 	return &connection{
-		ctx:      ctx,
-		remote:   remote,
-		incoming: incoming,
-		local:    local,
-		events:   events,
-		logger:   logger.With(slog.String("peer", remote.String())),
-		ndl:      ndl.With(slog.String("peer", remote.String())),
-		sendCh:   make(chan []byte, sendQueueSize),
-		closed:   make(chan struct{}),
+		ctx:          ctx,
+		remote:       remote,
+		incoming:     incoming,
+		local:        local,
+		replyVersion: replyVersion,
+		events:       events,
+		logger:       logger.With(slog.String("peer", remote.String())),
+		ndl:          ndl.With(slog.String("peer", remote.String())),
+		sendCh:       make(chan []byte, sendQueueSize),
+		closed:       make(chan struct{}),
 	}
+}
+
+// Outgoing reports whether the connection was established by Fork Detector.
+func (c *connection) Outgoing() bool {
+	return !c.incoming
 }
 
 // RemoteAddrPort returns the address of the peer.
@@ -184,6 +193,8 @@ func (c *connection) OnHandshake(w networking.EndpointWriter, h networking.Hands
 		return
 	}
 	if c.incoming {
+		// The version of the reply is selected by the version of the peer to be acceptable for it.
+		c.local.Version = c.replyVersion(hs.Version)
 		if err := c.writeHandshake(w); err != nil {
 			c.logger.Debug("Failed to send handshake", logging.Error(err))
 			c.Close()

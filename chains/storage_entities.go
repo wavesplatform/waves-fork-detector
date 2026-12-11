@@ -8,6 +8,8 @@ import (
 	"net/netip"
 
 	"github.com/wavesplatform/gowaves/pkg/proto"
+
+	"github.com/alexeykiselev/waves-fork-detector/peerid"
 )
 
 func idKeyBytes(prefix byte, id proto.BlockID) []byte {
@@ -32,27 +34,27 @@ func numKeyFromBytes(data []byte) (byte, uint64) {
 	return data[0], binary.BigEndian.Uint64(data[prefixSize:])
 }
 
-func addrKeyBytes(addr netip.Addr) []byte {
-	const bitsInByte = 8
-	s := addr.BitLen() / bitsInByte
-	buf := make([]byte, prefixSize+s)
+// legacyLeashKeySize is the size of the key of a leash stored by previous versions, the key contains only
+// IPv4 address of the peer.
+const legacyLeashKeySize = prefixSize + net.IPv4len
+
+// leashKeyBytes returns the key of the leash of the peer: the prefix followed by the binary peer ID.
+func leashKeyBytes(peer peerid.ID) []byte {
+	buf := make([]byte, prefixSize, prefixSize+peerid.Size)
 	buf[0] = leashPrefix
-	copy(buf[prefixSize:], addr.AsSlice())
-	return buf
+	return peer.AppendTo(buf)
 }
 
-func addrKeyFromBytes(data []byte) netip.Addr {
-	if l := len(data); l != prefixSize+net.IPv4len && l != prefixSize+net.IPv6len {
-		panic(fmt.Sprintf("invalid size %d of key", l))
+// leashAddrPrefix returns the common prefix of the keys of leashes of all peers on the given address.
+func leashAddrPrefix(addr netip.Addr) []byte {
+	return append([]byte{leashPrefix}, peerid.AddrPrefix(addr)...)
+}
+
+func leashKeyToPeer(data []byte) (peerid.ID, error) {
+	if len(data) != prefixSize+peerid.Size || data[0] != leashPrefix {
+		return peerid.ID{}, fmt.Errorf("invalid leash key of size %d", len(data))
 	}
-	if data[0] != leashPrefix {
-		panic("invalid key prefix")
-	}
-	addr, ok := netip.AddrFromSlice(data[prefixSize:])
-	if !ok {
-		panic("invalid IP address")
-	}
-	return addr
+	return peerid.FromBytes(data[prefixSize:])
 }
 
 type block struct {

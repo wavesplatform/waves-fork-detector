@@ -1,18 +1,19 @@
-quiet: False
-disable-version-string: True
-with-expecter: True
-mockname: "Mock{{.InterfaceName}}"
-filename: "{{.InterfaceName | snakecase}}.go"
-
-inpackage: True
-
+dir: '{{.InterfaceDir}}'
+structname: Mock{{.InterfaceName}}
+template: testify
 packages:
   github.com/alexeykiselev/waves-fork-detector/peers:
     interfaces:
       HistoryRequester:
+        config:
+          filename: mock_history_requester.go
   github.com/alexeykiselev/waves-fork-detector/chains:
     interfaces:
       HistoryProvider:
+        config:
+          filename: mock_history_provider.go
   github.com/alexeykiselev/waves-fork-detector/loading:
     interfaces:
       Reporter:
+        config:
+          filename: mock_reporter_test.go

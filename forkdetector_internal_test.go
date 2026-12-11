@@ -101,6 +101,7 @@ func TestInitializePeersPreservesExpiredSeeds(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, reg.Close()) })
 
+	// Old records are converted on opening: every one becomes an address and a peer with zero nonce.
 	initializePeers(reg, []*net.TCPAddr{net.TCPAddrFromAddrPort(seed)}, logger)
 	// A subsequent timer-driven prune must also retain the disconnected seed.
 	removed, err := reg.PruneStalePeers()
@@ -110,8 +111,19 @@ func TestInitializePeersPreservesExpiredSeeds(t *testing.T) {
 	available, err := reg.TakeAvailableAddresses()
 	require.NoError(t, err)
 	require.ElementsMatch(t, []netip.AddrPort{seed, fresh}, available)
-	restored, err := reg.Peer(seed.Addr())
+	known, err := reg.KnownAddresses()
 	require.NoError(t, err)
-	require.Equal(t, peers.PeerConnected, restored.State)
-	require.True(t, restored.LastSeen.Before(time.Now().Add(-30*24*time.Hour)))
+	require.Len(t, known, 2)
+	for _, a := range known {
+		if a.AddressPort != seed {
+			continue
+		}
+		require.Equal(t, peers.PeerConnected, a.State)
+		require.True(t, a.LastSeen.Before(time.Now().Add(-30*24*time.Hour)))
+	}
+	// Only the peer that was seen recently is retained, the address of the seed is kept without its old peer.
+	all, err := reg.Peers()
+	require.NoError(t, err)
+	require.Len(t, all, 1)
+	require.Equal(t, fresh.Addr(), all[0].ID().Addr)
 }

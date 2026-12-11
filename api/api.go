@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/alexeykiselev/waves-fork-detector/chains"
+	"github.com/alexeykiselev/waves-fork-detector/peerid"
 	"github.com/alexeykiselev/waves-fork-detector/peers"
 	"github.com/alexeykiselev/waves-fork-detector/version"
 )
@@ -133,6 +134,8 @@ func (a *API) routes(rootMountPath string, swaggerFS fs.FS) chi.Router {
 		r.Use(middleware.SetHeader("Content-Type", "application/json"))
 		r.Get("/peers/all", a.peers)
 		r.Get("/peers/friendly", a.friendly)
+		r.Get("/peers/{address}", a.peersOnAddress)
+		r.Get("/addresses", a.addresses)
 		r.Get("/connections", a.connections)
 		r.Get("/heads", a.heads)
 		r.Get("/leashes", a.leashes)
@@ -168,10 +171,16 @@ func (a *API) status(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
 		return
 	}
+	addresses, err := a.registry.KnownAddresses()
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
+		return
+	}
 	s := status{
 		Version:             version.ForkDetectorVersion(),
 		ShortForksCount:     stats.Short,
 		LongForksCount:      stats.Long,
+		AddressesCount:      len(addresses),
 		AllPeersCount:       len(all),
 		FriendlyPeersCount:  len(friends),
 		ConnectedPeersCount: len(connections),
@@ -194,6 +203,46 @@ func (a *API) peers(w http.ResponseWriter, _ *http.Request) {
 	err = json.NewEncoder(w).Encode(all)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to marshal peers to JSON: %v", err), http.StatusInternalServerError)
+		return
+	}
+}
+
+// peersOnAddress returns the list of known peers selected by the address parameter: all peers on the IP address
+// or the single peer with the given ID.
+func (a *API) peersOnAddress(w http.ResponseWriter, r *http.Request) {
+	sel, err := parseSelector(chi.URLParam(r, "address"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	found, err := a.registry.PeersOnAddr(sel.addr())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
+		return
+	}
+	selected := make([]peers.Peer, 0, len(found))
+	for i := range found {
+		if sel.match(found[i].ID()) {
+			selected = append(selected, found[i])
+		}
+	}
+	err = json.NewEncoder(w).Encode(selected)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to marshal peers to JSON: %v", err), http.StatusInternalServerError)
+		return
+	}
+}
+
+// addresses returns the list of all known network addresses of nodes.
+func (a *API) addresses(w http.ResponseWriter, _ *http.Request) {
+	all, err := a.registry.KnownAddresses()
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
+		return
+	}
+	err = json.NewEncoder(w).Encode(all)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to marshal addresses to JSON: %v", err), http.StatusInternalServerError)
 		return
 	}
 }
@@ -264,7 +313,7 @@ func (a *API) leashes(w http.ResponseWriter, _ *http.Request) {
 	}
 	m := make(map[proto.BlockID][]string)
 	for _, l := range leashes {
-		m[l.BlockID] = append(m[l.BlockID], l.Addr.String())
+		m[l.BlockID] = append(m[l.BlockID], l.Peer.String())
 	}
 	r := make([]leashInfo, 0, len(m))
 	for k, v := range m {
@@ -310,7 +359,7 @@ func (a *API) forks(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// activeForks returns the combined info about forks for all ever connected peers.
+// activeForks returns the combined info about forks of connected peers.
 func (a *API) activeForks(w http.ResponseWriter, r *http.Request) {
 	rps, err := getPeers(r)
 	if err != nil {
@@ -322,21 +371,19 @@ func (a *API) activeForks(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
 		return
 	}
-	size := len(connections)
-	if s := len(rps); s > 0 {
-		size = min(size, s)
-	}
-	ps := make(map[netip.Addr]struct{}, size)
-	for _, conn := range connections {
-		if _, ok := rps[conn.ID()]; len(rps) > 0 && !ok {
-			continue
+	ps := chains.LookupPeers{IDs: make(map[peerid.ID]struct{}, len(connections))}
+	for i := range connections {
+		if id := connections[i].ID(); rps.Match(id) {
+			ps.IDs[id] = struct{}{}
 		}
-		ps[conn.ID()] = struct{}{}
 	}
-	forks, err := a.linkage.Forks(ps)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
-		return
+	forks := make([]chains.Fork, 0)
+	if !ps.IsEmpty() { // The empty filter selects all peers, but here it means no connected peers selected.
+		forks, err = a.linkage.Forks(ps)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
+			return
+		}
 	}
 	err = json.NewEncoder(w).Encode(forks)
 	if err != nil {
@@ -345,73 +392,71 @@ func (a *API) activeForks(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// fork returns the info about fork of the given peer.
+// fork returns the info about the fork of the peer selected by the address parameter.
+// For a peer ID the single fork is returned. For an IP address the result is the list of forks of all peers
+// on the address, because many nodes can work on the same address.
 func (a *API) fork(w http.ResponseWriter, r *http.Request) {
-	addr := chi.URLParam(r, "address")
-	peer, err := netip.ParseAddr(addr)
+	sel, err := parseSelector(chi.URLParam(r, "address"))
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Invalid peer address '%s'", addr), http.StatusBadRequest)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	ok, err := a.linkage.HasLeash(peer)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
-		return
-	}
-	if !ok {
-		http.Error(w, fmt.Sprintf("Peer '%s' is unknown", addr), http.StatusNotFound)
-		return
-	}
-	fork, err := a.linkage.Fork(peer)
+	forks, err := a.selectedForks(sel)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
 		return
 	}
-	err = json.NewEncoder(w).Encode(fork)
+	if len(forks) == 0 {
+		http.Error(w, fmt.Sprintf("Peer '%s' is unknown", sel.String()), http.StatusNotFound)
+		return
+	}
+	if sel.exact {
+		err = json.NewEncoder(w).Encode(forks[0])
+	} else {
+		err = json.NewEncoder(w).Encode(forks)
+	}
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to marshal status to JSON: %v", err), http.StatusInternalServerError)
 		return
 	}
 }
 
-// forkGenerators returns the list of generators of the fork of the given peer.
+// forkGenerators returns the list of generators of the fork of the peer selected by the address parameter.
+// An IP address is accepted only if all peers on the address are on the same fork.
 func (a *API) forkGenerators(w http.ResponseWriter, r *http.Request) {
-	addr := chi.URLParam(r, "address")
-	peer, err := netip.ParseAddr(addr)
+	sel, err := parseSelector(chi.URLParam(r, "address"))
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Invalid peer address '%s'", addr), http.StatusBadRequest)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
 	count := chi.URLParam(r, "blocks")
 	c, err := strconv.Atoi(count)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Invalid number of blocks '%s'", addr), http.StatusBadRequest)
+		http.Error(w, fmt.Sprintf("Invalid number of blocks '%s'", count), http.StatusBadRequest)
 		return
 	}
-
-	ok, err := a.linkage.HasLeash(peer)
+	forks, err := a.selectedForks(sel)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
 		return
 	}
-	if !ok {
-		http.Error(w, fmt.Sprintf("Peer '%s' is unknown", addr), http.StatusNotFound)
+	switch len(forks) {
+	case 0:
+		http.Error(w, fmt.Sprintf("Peer '%s' is unknown", sel.String()), http.StatusNotFound)
+		return
+	case 1:
+	default:
+		http.Error(w, fmt.Sprintf("Peers on address '%s' are on %d different forks, specify the peer ID",
+			sel.String(), len(forks)), http.StatusConflict)
 		return
 	}
-	fork, err := a.linkage.Fork(peer)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
-		return
-	}
-
+	fork := forks[0]
 	if c == 0 {
 		c = fork.Length
 		if fork.Longest {
 			c = 1000 // For the longest fork we get only generators of 1000 last blocks.
 		}
 	}
-
 	generators, err := a.linkage.ForkGenerators(fork.HeadBlock, c)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
@@ -424,19 +469,89 @@ func (a *API) forkGenerators(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func getPeers(r *http.Request) (map[netip.Addr]struct{}, error) {
+// selectedForks returns the forks of the selected peers that have leashes, every fork only once.
+func (a *API) selectedForks(sel selector) ([]chains.Fork, error) {
+	leashed, err := a.linkage.LeashedPeers(sel.addr())
+	if err != nil {
+		return nil, err
+	}
+	forks := make([]chains.Fork, 0, len(leashed))
+	heads := make(map[proto.BlockID]struct{}, len(leashed))
+	for _, id := range leashed {
+		if !sel.match(id) {
+			continue
+		}
+		fork, fErr := a.linkage.Fork(id)
+		if fErr != nil {
+			return nil, fErr
+		}
+		if _, ok := heads[fork.HeadBlock]; ok {
+			continue
+		}
+		heads[fork.HeadBlock] = struct{}{}
+		forks = append(forks, fork)
+	}
+	return forks, nil
+}
+
+// selector selects peers in requests: either the single peer by its ID in form of "IP-nonce",
+// or all peers on the IP address.
+type selector struct {
+	id    peerid.ID // Only the address is set if not exact.
+	exact bool
+}
+
+func parseSelector(s string) (selector, error) {
+	if id, err := peerid.Parse(s); err == nil {
+		return selector{id: id, exact: true}, nil
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil || !addr.Unmap().Is4() {
+		return selector{}, fmt.Errorf("invalid peer %q: IPv4 address or peer ID 'IP-nonce' expected", s)
+	}
+	return selector{id: peerid.New(addr, 0), exact: false}, nil
+}
+
+func (s selector) addr() netip.Addr {
+	return s.id.Addr
+}
+
+func (s selector) match(id peerid.ID) bool {
+	if s.exact {
+		return id == s.id
+	}
+	return id.Addr == s.id.Addr
+}
+
+func (s selector) String() string {
+	if s.exact {
+		return s.id.String()
+	}
+	return s.id.Addr.String()
+}
+
+// getPeers parses the filter of peers from the comma-separated list of peer IDs and IP addresses.
+func getPeers(r *http.Request) (chains.LookupPeers, error) {
 	const peersParam = "peers"
 	ss := strings.Split(r.URL.Query().Get(peersParam), ",")
-	m := make(map[netip.Addr]struct{}, len(ss))
+	lp := chains.LookupPeers{
+		IDs:   make(map[peerid.ID]struct{}, len(ss)),
+		Addrs: make(map[netip.Addr]struct{}, len(ss)),
+	}
 	for _, s := range ss {
 		s = strings.TrimSpace(s)
-		if len(s) > 0 {
-			p, err := netip.ParseAddr(s)
-			if err != nil {
-				return nil, fmt.Errorf("invalid peer %q: %w", s, err)
-			}
-			m[p] = struct{}{}
+		if len(s) == 0 {
+			continue
+		}
+		sel, err := parseSelector(s)
+		if err != nil {
+			return chains.LookupPeers{}, err
+		}
+		if sel.exact {
+			lp.IDs[sel.id] = struct{}{}
+		} else {
+			lp.Addrs[sel.addr()] = struct{}{}
 		}
 	}
-	return m, nil
+	return lp, nil
 }

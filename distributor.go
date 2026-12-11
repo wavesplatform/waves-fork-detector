@@ -18,6 +18,7 @@ import (
 
 	"github.com/alexeykiselev/waves-fork-detector/chains"
 	"github.com/alexeykiselev/waves-fork-detector/loading"
+	"github.com/alexeykiselev/waves-fork-detector/peerid"
 	"github.com/alexeykiselev/waves-fork-detector/peers"
 )
 
@@ -105,85 +106,100 @@ func (d *Distributor) handleEvent(event networkEvent) {
 }
 
 func (d *Distributor) handleConnected(conn peers.Connection) {
-	addr := conn.RemoteAddrPort().Addr()
-	if err := d.registry.RegisterPeer(addr, conn, conn.Handshake()); err != nil {
-		d.logger.Warn("Failed to register peer, closing connection", slog.String("peer", addr.String()),
+	id, err := d.registry.RegisterPeer(conn)
+	if err != nil {
+		d.logger.Warn("Failed to register peer, closing connection", slog.String("peer", id.String()),
 			logging.Error(err))
 		conn.Close()
+		return
+	}
+	// A restarted node returns with a new nonce, so it is a new peer. Let it continue from the leash of
+	// the previous peer on the same address.
+	inherited, err := d.linkage.InheritLeash(id, d.registry.ConnectedPeers())
+	if err != nil {
+		d.logger.Warn("Failed to inherit leash", slog.String("peer", id.String()), logging.Error(err))
+		return
+	}
+	if inherited {
+		d.logger.Debug("Peer inherited the leash of a disconnected peer on the same address",
+			slog.String("peer", id.String()))
 	}
 }
 
 func (d *Distributor) handleDisconnected(conn peers.Connection, cause error) {
-	addr := conn.RemoteAddrPort().Addr()
-	d.logger.Info("Connection with peer closed", slog.String("peer", addr.String()))
+	id := peers.ConnectionID(conn)
+	d.logger.Info("Connection with peer closed", slog.String("peer", id.String()))
 	if cause != nil {
-		d.logger.Debug("Peer failed with error", slog.String("peer", addr.String()), logging.Error(cause))
+		d.logger.Debug("Peer failed with error", slog.String("peer", id.String()), logging.Error(cause))
 	}
-	if err := d.registry.UnregisterConnection(addr, conn); err != nil {
-		d.logger.Warn("Failed to unregister peer", slog.String("peer", addr.String()), logging.Error(err))
+	if err := d.registry.UnregisterConnection(conn); err != nil {
+		d.logger.Warn("Failed to unregister peer", slog.String("peer", id.String()), logging.Error(err))
 	}
 }
 
 func (d *Distributor) handleMessage(conn peers.Connection, msg proto.Message) {
-	addr := conn.RemoteAddrPort().Addr()
+	id, ok := d.registry.Registered(conn)
+	if !ok {
+		return // Ignore messages of the connections that failed the registration and are closing.
+	}
 	switch v := msg.(type) {
 	case *proto.GetPeersMessage:
 		d.handleGetPeersMessage(conn)
 	case *proto.PeersMessage:
 		d.handlePeersMessage(v)
 	case *proto.SignaturesMessage:
-		d.handleSignaturesMessage(addr, v.Signatures)
+		d.handleSignaturesMessage(id, v.Signatures)
 	case *proto.BlockMessage:
-		d.handleBlockMessage(addr, v)
+		d.handleBlockMessage(id, v)
 	case *proto.ScoreMessage:
-		d.handleScoreMessage(addr, v.Score)
+		d.handleScoreMessage(id, v.Score)
 	case *proto.MicroBlockInvMessage:
-		d.handleMicroBlockInvMessage(addr, v)
+		d.handleMicroBlockInvMessage(id, v)
 	case *proto.PBBlockMessage:
-		d.handleProtoBlockMessage(addr, v)
+		d.handleProtoBlockMessage(id, v)
 	case *proto.BlockIDsMessage:
-		d.handleBlockIDsMessage(addr, v.Blocks)
+		d.handleBlockIDsMessage(id, v.Blocks)
 	}
 }
 
-func (d *Distributor) handleScoreMessage(addr netip.Addr, score []byte) {
+func (d *Distributor) handleScoreMessage(peer peerid.ID, score []byte) {
 	s := big.NewInt(0).SetBytes(score)
-	d.logger.Debug("New score received", slog.String("score", s.String()), slog.String("peer", addr.String()))
-	if err := d.registry.UpdatePeerScore(addr, s); err != nil {
-		d.logger.Debug("Failed to update score of peer", slog.String("peer", addr.String()), logging.Error(err))
+	d.logger.Debug("New score received", slog.String("score", s.String()), slog.String("peer", peer.String()))
+	if err := d.registry.UpdatePeerScore(peer, s); err != nil {
+		d.logger.Debug("Failed to update score of peer", slog.String("peer", peer.String()), logging.Error(err))
 	}
 }
 
-func (d *Distributor) handleBlockMessage(addr netip.Addr, bm *proto.BlockMessage) {
+func (d *Distributor) handleBlockMessage(peer peerid.ID, bm *proto.BlockMessage) {
 	b := &proto.Block{}
 	if err := b.UnmarshalBinary(bm.BlockBytes, d.scheme); err != nil {
-		d.logger.Warn("Failed to unmarshal block from peer", slog.String("peer", addr.String()), logging.Error(err))
+		d.logger.Warn("Failed to unmarshal block from peer", slog.String("peer", peer.String()), logging.Error(err))
 		return
 	}
-	d.handleBlock(b, addr)
+	d.handleBlock(b, peer)
 }
 
-func (d *Distributor) handleProtoBlockMessage(addr netip.Addr, bm *proto.PBBlockMessage) {
+func (d *Distributor) handleProtoBlockMessage(peer peerid.ID, bm *proto.PBBlockMessage) {
 	b := &proto.Block{}
 	if err := b.UnmarshalFromProtobuf(bm.PBBlockBytes); err != nil {
-		d.logger.Warn("Failed to unmarshal protobuf block from peer", slog.String("peer", addr.String()),
+		d.logger.Warn("Failed to unmarshal protobuf block from peer", slog.String("peer", peer.String()),
 			logging.Error(err))
 		return
 	}
-	d.handleBlock(b, addr)
+	d.handleBlock(b, peer)
 }
 
-func (d *Distributor) handleBlock(block *proto.Block, addr netip.Addr) {
+func (d *Distributor) handleBlock(block *proto.Block, peer peerid.ID) {
 	d.logger.Info("Block received from peer", slog.String("block", block.BlockID().String()),
-		slog.String("peer", addr.String()))
-	if err := d.linkage.PutBlock(block, addr); err != nil && !errors.Is(err, chains.ErrParentNotFound) {
-		d.logger.Warn("Failed to handle block from peer", slog.String("peer", addr.String()),
+		slog.String("peer", peer.String()))
+	if err := d.linkage.PutBlock(block, peer); err != nil && !errors.Is(err, chains.ErrParentNotFound) {
+		d.logger.Warn("Failed to handle block from peer", slog.String("peer", peer.String()),
 			logging.Error(fmt.Errorf("failed to append block: %w", err)))
 		return
 	}
 	d.logger.Debug("Block was appended", slog.String("block", block.BlockID().String()),
-		slog.String("peer", addr.String()))
-	d.blockCh <- loading.BlockPackage{Peer: addr, Block: block}
+		slog.String("peer", peer.String()))
+	d.blockCh <- loading.BlockPackage{Peer: peer, Block: block}
 }
 
 func (d *Distributor) handlePeersMessage(pm *proto.PeersMessage) {
@@ -204,7 +220,7 @@ func (d *Distributor) handlePeersMessage(pm *proto.PeersMessage) {
 }
 
 func (d *Distributor) handleGetPeersMessage(conn peers.Connection) {
-	d.logger.Debug("Get peers request received", slog.String("peer", conn.RemoteAddrPort().Addr().String()))
+	d.logger.Debug("Get peers request received", slog.String("peer", conn.RemoteAddrPort().String()))
 	activePeers, err := d.registry.ActivePeers()
 	if err != nil {
 		d.logger.Warn("Failed to get peers", logging.Error(err))
@@ -226,36 +242,36 @@ func (d *Distributor) handleGetPeersMessage(conn peers.Connection) {
 	conn.Send(&proto.PeersMessage{Peers: infos})
 }
 
-func (d *Distributor) handleSignaturesMessage(addr netip.Addr, signatures []crypto.Signature) {
+func (d *Distributor) handleSignaturesMessage(peer peerid.ID, signatures []crypto.Signature) {
 	ids := make([]proto.BlockID, len(signatures))
 	for i, s := range signatures {
 		ids[i] = proto.NewBlockIDFromSignature(s)
 	}
-	d.logger.Debug("Signatures received", slog.String("peer", addr.String()))
-	d.idsCh <- loading.IDsPackage{Peer: addr, IDs: ids}
+	d.logger.Debug("Signatures received", slog.String("peer", peer.String()))
+	d.idsCh <- loading.IDsPackage{Peer: peer, IDs: ids}
 }
 
-func (d *Distributor) handleBlockIDsMessage(addr netip.Addr, ids []proto.BlockID) {
+func (d *Distributor) handleBlockIDsMessage(peer peerid.ID, ids []proto.BlockID) {
 	if len(ids) == 0 {
-		d.logger.Warn("Empty IDs list received", slog.String("peer", addr.String()))
+		d.logger.Warn("Empty IDs list received", slog.String("peer", peer.String()))
 		return
 	}
 	d.logger.Debug("Block IDs received", slog.String("first", ids[0].ShortString()),
-		slog.String("last", ids[len(ids)-1].ShortString()), slog.String("peer", addr.String()))
-	d.idsCh <- loading.IDsPackage{Peer: addr, IDs: ids}
+		slog.String("last", ids[len(ids)-1].ShortString()), slog.String("peer", peer.String()))
+	d.idsCh <- loading.IDsPackage{Peer: peer, IDs: ids}
 }
 
-func (d *Distributor) handleMicroBlockInvMessage(addr netip.Addr, msg *proto.MicroBlockInvMessage) {
+func (d *Distributor) handleMicroBlockInvMessage(peer peerid.ID, msg *proto.MicroBlockInvMessage) {
 	inv := &proto.MicroBlockInv{}
 	if umErr := inv.UnmarshalBinary(msg.Body); umErr != nil {
 		d.logger.Warn("Failed to unmarshal MicroBlockInv message", logging.Error(umErr))
 		return
 	}
-	if putErr := d.linkage.PutMicroBlock(inv, addr); putErr != nil {
+	if putErr := d.linkage.PutMicroBlock(inv, peer); putErr != nil {
 		d.logger.Warn("Failed to append micro-block", slog.String("block", inv.TotalBlockID.String()),
-			slog.String("peer", addr.String()), logging.Error(putErr))
+			slog.String("peer", peer.String()), logging.Error(putErr))
 		return
 	}
 	d.logger.Info("Micro-block received from peer", slog.String("block", inv.TotalBlockID.String()),
-		slog.String("peer", addr.String()))
+		slog.String("peer", peer.String()))
 }

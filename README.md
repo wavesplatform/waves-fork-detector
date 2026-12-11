@@ -31,7 +31,15 @@ Fork Detector supports only IPv4 addresses. This limitation exists due to the Wa
 
 ### Multiple nodes on the same IP address
 
-Fork Detector distinguishes nodes solely by their IP addresses. If multiple nodes are running on the same IP address, Fork Detector will be unable to differentiate between them and will only support a connection to one of them, with no guarantee as to which one.
+Fork Detector identifies a node by its IP address and the nonce from its handshake. The identifier is written as `IP-nonce`, for example `159.69.126.149-325196`. So, multiple nodes running on the same IP address, for example behind NAT, are different peers: each one has its own connection, Score, `leash` and place in the list of forks.
+
+The API accepts both forms where a node has to be selected: the identifier `IP-nonce` selects the single node, and a plain IP address selects all nodes on that address.
+
+A node gets a new nonce on every start, so a restarted node returns as a new peer. To avoid loading its history from the genesis block again, the new peer takes over the `leash` of a peer on the same IP address that is not connected at the moment. The record of the previous peer that listened on the same address and port is removed.
+
+Network addresses to connect to are stored separately from peers and are identified by IP address and port, because nothing else is known about the node behind an address before a handshake. So, Fork Detector can connect to several nodes that listen on different ports of the same IP address.
+
+Databases created by previous versions are converted automatically at the first start: peers and their `leashes` were identified by IP address only.
 
 ### Version selection
 
@@ -44,40 +52,78 @@ Full API documentation in the OpenAPI format is available at the `/api/` endpoin
 
 ### `GET` `/api/peers/all`
 
-The method returns a list of addresses of all known nodes. These addresses were received from other nodes during the known node exchange, but a connection to all of them is not guaranteed.
+The method returns a list of all known nodes: the nodes that sent a handshake to Fork Detector at least once. Network addresses that were only received from other nodes are returned by the method [GET /api/addresses](#get-apiaddresses).
 
 Reply example:
 ```json
 [
   {
-    "address": "79.199.35.153:0",
-    "nonce": 0,
-    "name": "",
-    "version": "0.0.0",
-    "state": 0,
-    "next_attempt": "0001-01-01T00:00:00Z",
-    "score": null,
+    "id": "79.199.35.153-325196",
+    "address": "79.199.35.153:6868",
+    "nonce": 325196,
+    "name": "node",
+    "version": "1.5.8",
+    "state": 1,
+    "score": 967109273317885729102590,
     "last_seen": "2024-11-06T12:26:11Z"
   }
 ]
 ```
 
 Reply fields:
-* `address` - IP address and port of the node. The port has a zero value in case of an incoming connection (node on an ephemeral port) or if no connection was established.
-* `nonce` - random nonce; zero if there was no connection to the node.
-* `name` - name of the node; empty string if no connection was made.
-* `version` - node’s version; zero if no connection was established.
-* `state` - state of the connection to the node:
-    * `0` `Unknown`- unknown node, no successful connection was made to the address.
+* `id` - identifier of the node in the form of `IP-nonce`.
+* `address` - IP address of the node and the port from its declared address. The port has a zero value if the node declared no address, for example a node behind NAT.
+* `nonce` - nonce from the handshake of the node.
+* `name` - name of the node.
+* `version` - node’s version.
+* `state` - state of the node:
     * `1` `Connected` - successful connection was made, and the network byte and version are acceptable.
     * `2` `Hostile` - successful connection was established, but the network byte or version is not acceptable.
-* `next_attempt` - time when the next attempt to connect to the node is planned. This field is used during version selection (see the section [Version Selection](#version-selection)).
-* `score` - last known value of the Score; `null` value if there was no connection.
-* `last_seen` - time of the last activity of the node: the last successful handshake, Score update or disconnection. For a node that was never connected, it is the time when its address was discovered.
+* `score` - last known value of the Score; `null` value if the node did not report it.
+* `last_seen` - time of the last activity of the node: the last successful handshake, Score update or disconnection.
 
-Legacy records without `last_seen`, including configured seeds, receive the current time during pruning after an upgrade.
+Records without `last_seen` receive the current time during pruning after an upgrade.
 
-Pruning runs at startup and every hour. Nodes that were not seen for 30 days are removed from storage, except configured seed peers and peers with active or pending connections. When other nodes request known peers, Fork Detector replies only with nodes that have connected successfully at least once, have a known listening port, and are connected at the moment or were seen within the last 96 hours (at most 1000 addresses).
+Pruning runs at startup and every hour. Nodes and addresses that were not seen for 30 days are removed from storage, except connected nodes, configured seed addresses and addresses with pending connections. When other nodes request known peers, Fork Detector replies only with nodes that have connected successfully at least once, have a known listening port, and are connected at the moment or were seen within the last 96 hours (at most 1000 addresses).
+
+### `GET` `/api/peers/{address}`
+
+The method returns the list of known nodes selected by the `address` parameter: all nodes on the given IP address, or the single node with the given identifier `IP-nonce`. The list is empty if no nodes are known.
+
+Request examples:
+```bash
+curl -X GET "http://127.0.0.1:8080/api/peers/79.199.35.153"
+curl -X GET "http://127.0.0.1:8080/api/peers/79.199.35.153-325196"
+```
+
+Reply fields are the same as those for the method [GET /api/peers/all](#get-apipeersall).
+
+### `GET` `/api/addresses`
+
+The method returns a list of all known network addresses of nodes. These are the configured seeds, the addresses received from other nodes during the known node exchange, and the addresses declared by connected nodes. A connection to all of them is not guaranteed.
+
+Reply example:
+```json
+[
+  {
+    "address": "79.199.35.153:6868",
+    "version": "1.5.0",
+    "state": 0,
+    "next_attempt": "2024-11-06T12:36:11Z",
+    "last_seen": "2024-11-06T12:26:11Z"
+  }
+]
+```
+
+Reply fields:
+* `address` - IP address and port to connect to.
+* `version` - version to use in the next connection attempt; after a successful connection it is the version of the node.
+* `state` - state of the address:
+    * `0` `Unknown`- no successful connection was made to the address.
+    * `1` `Connected` - successful connection was made, and the network byte and version are acceptable.
+    * `2` `Hostile` - successful connection was established, but the network byte or version is not acceptable. Fork Detector does not connect to such address anymore.
+* `next_attempt` - time when the next attempt to connect to the address is allowed. This field is used during version selection (see the section [Version Selection](#version-selection)).
+* `last_seen` - time of the last successful connection to the address or disconnection from it. For an address that was never connected, it is the time when the address was discovered.
 
 ### `GET` `/api/peers/friendly`
 
@@ -162,7 +208,7 @@ Reply example:
     "generator": "3PQ9hZ36dyXGcqabcrHXsjP9PaQMqy69yeE",
     "peers_count": 1,
     "peers": [
-      "52.203.105.100"
+      "52.203.105.100-325196"
     ]
   }
 ]
@@ -175,7 +221,7 @@ Reply fields:
 * `timestamp` — block creation timestamp.
 * `generator` — block generator’s address.
 * `peers_count` — number of nodes that report the  block.
-* `peers` — list of addresses of nodes that report the block.
+* `peers` — list of identifiers of nodes that report the block.
 
 ### `GET` `/api/status`
 
@@ -187,6 +233,7 @@ Reply example:
   "version": "v0.3.3-4-g475be2f",
   "short_forks_count": 371,
   "long_forks_count": 76,
+  "addresses_count": 2540,
   "all_peers_count": 1993,
   "friendly_peers_count": 737,
   "connected_peers_count": 156,
@@ -198,6 +245,7 @@ Reply fields:
 * `version` — the version of Fork Detector.
 * `short_forks_count` — the number of alternative chains with a length of fewer than 5 blocks.
 * `long_forks_count` — the number of alternative chains with a length of more or equal than 5 blocks.
+* `addresses_count` — the number of known network addresses.
 * `all_peers_count` — the number of known nodes.
 * `friendly_peers_count` — the number of successfully connected nodes.
 * `connected_peers_count` — the number of ongoing connections.
@@ -208,11 +256,11 @@ Reply fields:
 The method returns the list of all chains. A chain is returned if at least one node is pointing to it. The list may contain chains that are no longer active.
 
 Request parameters:
-* `peers` — a comma-separated list of node addresses. The reply will contain only information for the listed nodes. If the list is empty or the parameter is missing, all chains will be returned.
+* `peers` — a comma-separated list of node identifiers `IP-nonce` and IP addresses. An IP address selects all nodes on it. The reply will contain only information for the selected nodes. If the list is empty or the parameter is missing, all chains will be returned.
 
 Request example:
 ```bash
-curl -X GET "http://127.0.0.1:8080/api/forks?peers=78.46.193.104,78.46.163.61,135.181.47.20,88.99.139.9"
+curl -X GET "http://127.0.0.1:8080/api/forks?peers=78.46.193.104,78.46.163.61-325196,135.181.47.20,88.99.139.9"
 ```
 
 Reply example:
@@ -243,7 +291,7 @@ Reply fields:
 * `head_height` — height of the last block in the chain.
 * `score` — calculated `Score` value for the chain.
 * `peers_count` — number of nodes on the chain.
-* `peers` — tlist of addresses of the nodes on the chain.
+* `peers` — list of identifiers of the nodes on the chain.
 * `last_common_block` — ID of the last common block with the main chain.
 * `length` — length of the chain, i.e., the number of blocks on the alternative chain since it diverged from the main chain.
 
@@ -252,7 +300,7 @@ Reply fields:
 The method returns a list of chains linked to the currently connected nodes.
 
 Request parameters:
-* `peers` — a comma-separated list of node addresses. The reply will contain only information for the listed nodes. If the list is empty or the parameter is missing, all chains will be returned.
+* `peers` — a comma-separated list of node identifiers `IP-nonce` and IP addresses. An IP address selects all nodes on it. The reply will contain only information for the selected nodes. If the list is empty or the parameter is missing, all chains will be returned.
 
 Request example:
 ```bash
@@ -285,12 +333,17 @@ Reply fields are the same as those for the method [GET /api/forks](#get-apiforks
 
 The method returns information about the chain linked to the given node. This method is useful for quickly checking the node’s fork.
 
-Request example:
+The `address` parameter is either the identifier of the node `IP-nonce` or an IP address:
+* for an identifier the reply is the chain of the node;
+* for an IP address the reply is the list of chains of all nodes on that address, each chain only once.
+
+Request examples:
 ```bash
+curl -X GET "http://127.0.0.1:8080/api/fork/78.46.193.104-325196"
 curl -X GET "http://127.0.0.1:8080/api/fork/78.46.193.104"
 ```
 
-Reply example:
+Reply example for an identifier:
 ```json
 {
   "longest": true,
@@ -301,9 +354,9 @@ Reply example:
   "score": 967132832313917783152756,
   "peers_count": 115,
   "peers": [
-    "3.75.7.51",
+    "3.75.7.51-764201",
 	...
-    "217.168.76.86"
+    "217.168.76.86-12094"
   ],
   "last_common_block": "yaUGcPLA5PCocexUCsigWSrnSFUMJxoGfias2yKM5J5",
   "length": 0
@@ -312,13 +365,15 @@ Reply example:
 
 Reply fields are the same as those for the method [GET /api/forks](#get-apiforks).
 
-### `GET` `/api/forks/{address}/generators/{blocks}`
+### `GET` `/api/fork/{address}/generators/{blocks}`
 
 The method returns an aggregated list of generator addresses for the chain of the given node and for the specified number of the most recent blocks.
 
+The `address` parameter is either the identifier of the node `IP-nonce` or an IP address. An IP address is accepted only while all nodes on it are on the same chain, otherwise the method replies with the status `409 Conflict` and the node has to be selected by its identifier.
+
 Request example:
 ```bash
-curl -X GET "http://127.0.0.1:8080/api/fork/45.33.22.96/generators/10"
+curl -X GET "http://127.0.0.1:8080/api/fork/45.33.22.96-325196/generators/10"
 ````
 
 Reply example:
