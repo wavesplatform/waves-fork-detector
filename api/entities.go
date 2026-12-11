@@ -11,6 +11,7 @@ type status struct {
 	Version             string `json:"version"`
 	ShortForksCount     int    `json:"short_forks_count"`
 	LongForksCount      int    `json:"long_forks_count"`
+	AddressesCount      int    `json:"addresses_count"`
 	AllPeersCount       int    `json:"all_peers_count"`
 	FriendlyPeersCount  int    `json:"friendly_peers_count"`
 	ConnectedPeersCount int    `json:"connected_peers_count"`

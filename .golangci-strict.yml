@@ -71,7 +71,7 @@ linters:
     exhaustive:
       check:
         - switch
-        - map
+        - mapliteral
     exhaustruct:
       exclude:
         - ^net/http.Client$
@@ -106,6 +106,9 @@ linters:
           paramsOnly: false
         underef:
           skipRecvDeref: false
+    gomoddirectives:
+      # TODO: temporary, remove together with the local gowaves replace in go.mod.
+      replace-local: true
     gomodguard_v2:
       blocked:
         - module: github.com/golang/protobuf

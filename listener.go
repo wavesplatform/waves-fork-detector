@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"sync"
 
 	"golang.org/x/sync/errgroup"
 
@@ -18,7 +19,8 @@ type Listener struct {
 	bind     proto.TCPAddr
 	declared proto.TCPAddr
 
-	cm *ConnectionManager
+	cm          *ConnectionManager
+	connections sync.WaitGroup // Goroutines serving accepted connections.
 
 	logger *slog.Logger
 }
@@ -51,7 +53,8 @@ func (l *Listener) Run(ctx context.Context) {
 	g.Go(l.run)
 }
 
-// Wait waits for the listener started by Run to stop and returns its error.
+// Wait waits for the listener started by Run and all accepted connections to stop and returns the error of
+// the listener.
 func (l *Listener) Wait() error {
 	return l.wait()
 }
@@ -71,6 +74,8 @@ func (l *Listener) run() error {
 		l.logger.Error("Failed to start listening", logging.Error(err))
 		return err
 	}
+	// Accepted connections are closed on cancellation of the context, wait for them before reporting the stop.
+	defer l.connections.Wait()
 	defer func() { _ = nl.Close() }()
 	// Unblock Accept when the shared context is canceled.
 	stop := context.AfterFunc(l.ctx, func() { _ = nl.Close() })
@@ -89,13 +94,12 @@ func (l *Listener) run() error {
 				l.logger.Error("Failed to accept connection", logging.Error(acErr))
 				continue
 			}
-			go func() {
+			l.connections.Go(func() {
 				if aErr := l.cm.Accept(l.ctx, conn); aErr != nil {
 					l.logger.Debug("Failed to accept incoming connection",
 						slog.String("remote", conn.RemoteAddr().String()), logging.Error(aErr))
-					return
 				}
-			}()
+			})
 		}
 	}
 }

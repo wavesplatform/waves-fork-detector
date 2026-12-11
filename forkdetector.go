@@ -10,7 +10,6 @@ import (
 	"syscall"
 
 	"github.com/wavesplatform/gowaves/pkg/logging"
-	"github.com/wavesplatform/gowaves/pkg/p2p/peer"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/alexeykiselev/waves-fork-detector/api"
@@ -27,7 +26,6 @@ const (
 	linkageNamespace     = "LNK"
 	listenerNamespace    = "LSN"
 	loaderNamespace      = "LDR"
-	netNamespace         = "NET"
 	netDataNamespace     = "NET.DATA"
 	registryNamespace    = "REG"
 	respawnNamespace     = "RSP"
@@ -94,11 +92,13 @@ func run() error {
 		return nil
 	})
 
-	parent := peer.NewParent(true)
-	nl := buildLogger(h, netNamespace, p.logNetwork)
-	ndl := buildLogger(h, netDataNamespace, p.logNetworkData)
-	connManger := NewConnectionManager(p.scheme, p.name, p.nonce, p.declaredAddress, reg, parent,
-		newLogger(h, connectionsNamespace), nl, ndl)
+	events := make(chan networkEvent, eventsQueueSize)
+	nh, ndl := networkLoggers(h, p.logNetwork, p.logNetworkData)
+	connManger, err := NewConnectionManager(p.scheme, p.name, p.nonce, p.declaredAddress, reg, events,
+		newLogger(h, connectionsNamespace), nh, ndl)
+	if err != nil {
+		return err
+	}
 
 	listener := NewListener(p.netBind, p.declaredAddress, connManger, newLogger(h, listenerNamespace))
 	listener.Run(ctx)
@@ -112,7 +112,7 @@ func run() error {
 	respawn := NewRespawn(reg, connManger, newLogger(h, respawnNamespace))
 	respawn.Run(ctx)
 
-	distributor := NewDistributor(p.scheme, linkage, reg, parent, newLogger(h, distributorNamespace))
+	distributor := NewDistributor(p.scheme, linkage, reg, events, newLogger(h, distributorNamespace))
 	distributor.Run(ctx)
 
 	loader := loading.NewLoader(reg, linkage, distributor.IDsCh(), distributor.BlockCh(),
@@ -142,8 +142,21 @@ func initializePeers(reg *peers.Registry, seeds []*net.TCPAddr, logger *slog.Log
 	if err != nil {
 		logger.Warn("Failed to prune stale peers", logging.Error(err))
 	} else if n > 0 {
-		logger.Info("Stale peers removed", slog.Int("count", n))
+		logger.Info("Stale peers and addresses removed", slog.Int("count", n))
 	}
+}
+
+// networkLoggers returns the handler for logging of the network stack and the logger of network data.
+// The data of messages is logged only by the logger of network data, so each of the two flags controls
+// its own part of the output.
+// The handler is returned instead of a logger, because sessions add the network namespace by themselves.
+func networkLoggers(h slog.Handler, logNetwork, logNetworkData bool) (slog.Handler, *slog.Logger) {
+	nh := slog.DiscardHandler
+	if logNetwork {
+		// Sessions attach the data of messages to their records, it is logged only by the data logger.
+		nh = noDataHandler{h: h}
+	}
+	return nh, buildLogger(h, netDataNamespace, logNetworkData)
 }
 
 func buildLogger(h slog.Handler, namespace string, enabled bool) *slog.Logger {

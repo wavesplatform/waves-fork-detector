@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/netip"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -26,9 +27,10 @@ type Respawn struct {
 	wait  func() error
 	timer *kairos.Timer
 
-	reg    *peers.Registry
-	cm     *ConnectionManager
-	logger *slog.Logger
+	reg         *peers.Registry
+	cm          *ConnectionManager
+	connections sync.WaitGroup // Goroutines serving outgoing connections.
+	logger      *slog.Logger
 }
 
 func NewRespawn(reg *peers.Registry, cm *ConnectionManager, logger *slog.Logger) *Respawn {
@@ -57,6 +59,8 @@ func (r *Respawn) Shutdown() {
 }
 
 func (r *Respawn) handleEvents() error {
+	// Outgoing connections are closed on cancellation of the context, wait for them before reporting the stop.
+	defer r.connections.Wait()
 	pruneTicker := time.NewTicker(pruneInterval)
 	defer pruneTicker.Stop()
 	for {
@@ -90,22 +94,24 @@ func (r *Respawn) pruneStalePeers() {
 		return
 	}
 	if n > 0 {
-		r.logger.Info("Stale peers removed", slog.Int("count", n))
+		r.logger.Info("Stale peers and addresses removed", slog.Int("count", n))
 	}
 }
 
 func (r *Respawn) establishConnections(addresses []netip.AddrPort) {
-	for _, a := range addresses {
-		go func(ap netip.AddrPort) {
+	for _, ap := range addresses {
+		r.connections.Go(func() {
 			addr := proto.NewTCPAddrFromString(ap.String())
-			if cErr := r.cm.Connect(r.ctx, addr); cErr != nil {
-				r.logger.Debug("Failed to establish outbound connection", slog.String("address", ap.String()), logging.Error(cErr))
-				if urErr := r.reg.UnregisterPeer(ap.Addr()); urErr != nil {
-					r.logger.Warn("Failed to unregister peer on connection failure", slog.String("address", ap.String()),
-						logging.Error(urErr))
-					return
-				}
+			cErr := r.cm.Connect(r.ctx, addr)
+			if cErr == nil {
+				return
 			}
-		}(a)
+			r.logger.Debug("Failed to establish outbound connection", slog.String("address", ap.String()),
+				logging.Error(cErr))
+			if faErr := r.reg.FailAttempt(ap); faErr != nil {
+				r.logger.Warn("Failed to record connection failure", slog.String("address", ap.String()),
+					logging.Error(faErr))
+			}
+		})
 	}
 }

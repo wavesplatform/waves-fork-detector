@@ -6,10 +6,9 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"time"
 
-	"github.com/wavesplatform/gowaves/pkg/p2p/incoming"
-	"github.com/wavesplatform/gowaves/pkg/p2p/outgoing"
-	"github.com/wavesplatform/gowaves/pkg/p2p/peer"
+	"github.com/wavesplatform/gowaves/pkg/networking"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 
 	"github.com/alexeykiselev/waves-fork-detector/peers"
@@ -17,112 +16,104 @@ import (
 
 const (
 	defaultApplication = "waves"
+	dialTimeout        = 5 * time.Second
 )
 
 type ConnectionManager struct {
-	network   string
-	name      string
-	nonce     uint32
-	declared  proto.TCPAddr
-	parent    peer.Parent
-	vp        peers.VersionProvider
-	discarded map[proto.PeerMessageID]bool
-	logger    *slog.Logger
-	nl        *slog.Logger // Network logger.
-	ndl       *slog.Logger // Network data logger.
+	network  string
+	name     string
+	nonce    uint64
+	declared proto.TCPAddr
+	vp       peers.VersionProvider
+	net      *networking.Network
+	conf     networking.Config // Base configuration of sessions, the handler is set for every session.
+	events   chan<- networkEvent
+	logger   *slog.Logger
+	ndl      *slog.Logger // Network data logger.
 }
 
+// NewConnectionManager creates the manager of connections to peers. Events of the connections are reported
+// to the events channel. The sessions log the operation of the network stack to the handler nh, adding their own
+// namespace. The network data is logged to ndl.
 func NewConnectionManager(
-	scheme byte, name string, nonce uint32, declared proto.TCPAddr, vp peers.VersionProvider, parent peer.Parent,
-	logger, nl, ndl *slog.Logger,
-) *ConnectionManager {
-	discardedMessages := map[proto.PeerMessageID]bool{
-		proto.ContentIDGetPeers:                  false,
-		proto.ContentIDPeers:                     false,
-		proto.ContentIDGetSignatures:             true,
-		proto.ContentIDSignatures:                false,
-		proto.ContentIDGetBlock:                  true,
-		proto.ContentIDBlock:                     false,
-		proto.ContentIDScore:                     false,
-		proto.ContentIDTransaction:               true,
-		proto.ContentIDInvMicroblock:             false,
-		proto.ContentIDMicroblockRequest:         true,
-		proto.ContentIDMicroblock:                true,
-		proto.ContentIDPBBlock:                   false,
-		proto.ContentIDPBMicroBlock:              true,
-		proto.ContentIDPBTransaction:             true,
-		proto.ContentIDGetBlockIDs:               true,
-		proto.ContentIDBlockIDs:                  false,
-		proto.ContentIDGetBlockSnapshot:          true,
-		proto.ContentIDMicroBlockSnapshot:        true,
-		proto.ContentIDBlockSnapshot:             true,
-		proto.ContentIDMicroBlockSnapshotRequest: true,
-		proto.ContentIDEndorseBlock:              true,
+	scheme byte, name string, nonce uint32, declared proto.TCPAddr, vp peers.VersionProvider,
+	events chan<- networkEvent, logger *slog.Logger, nh slog.Handler, ndl *slog.Logger,
+) (*ConnectionManager, error) {
+	p, err := newProtocol(uint64(nonce))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create connection manager: %w", err)
 	}
 	return &ConnectionManager{
-		network:   fmt.Sprintf("%s%c", defaultApplication, scheme),
-		name:      name,
-		nonce:     nonce,
-		declared:  declared,
-		parent:    parent,
-		vp:        vp,
-		discarded: discardedMessages,
-		logger:    logger,
-		nl:        nl,
-		ndl:       ndl,
-	}
+		network:  fmt.Sprintf("%s%c", defaultApplication, scheme),
+		name:     name,
+		nonce:    uint64(nonce),
+		declared: declared,
+		vp:       vp,
+		net:      networking.NewNetwork(),
+		conf:     networking.NewConfig().WithProtocol(p).WithSlogHandler(nh),
+		events:   events,
+		logger:   logger,
+		ndl:      ndl,
+	}, nil
 }
 
-func (h *ConnectionManager) Accept(ctx context.Context, conn net.Conn) error {
-	h.logger.Debug("New incoming connection", slog.String("remote", conn.RemoteAddr().String()))
+// Accept serves the incoming connection. It returns when the connection is over, the error is returned only if
+// the connection was not established.
+func (m *ConnectionManager) Accept(ctx context.Context, conn net.Conn) error {
+	m.logger.Debug("New incoming connection", slog.String("remote", conn.RemoteAddr().String()))
 
 	ap, err := netip.ParseAddrPort(conn.RemoteAddr().String())
 	if err != nil {
+		_ = conn.Close()
 		return fmt.Errorf("failed to handle incoming connection: %w", err)
 	}
-	ver, err := h.vp.SuggestVersion(ap.Addr())
-	if err != nil {
-		return err
-	}
-	params := incoming.PeerParams{
-		WavesNetwork: h.network,
-		Conn:         conn,
-		Skip:         h.skipFunc,
-		Parent:       h.parent,
-		DeclAddr:     h.declared,
-		NodeName:     h.name,
-		NodeNonce:    uint64(h.nonce),
-		Version:      ver,
-	}
-
-	return incoming.RunIncomingPeer(ctx, params, h.nl, h.ndl)
+	// The version of the handshake is selected later by the version of the peer.
+	return m.serve(ctx, conn, unmap(ap), proto.Version{}, true)
 }
 
-func (h *ConnectionManager) Connect(ctx context.Context, addr proto.TCPAddr) error {
-	h.logger.Debug("New outgoing connection", slog.String("address", addr.String()))
-	params := outgoing.EstablishParams{
-		Address:      addr,
-		WavesNetwork: h.network,
-		Parent:       h.parent,
-		DeclAddr:     h.declared,
-		Skip:         h.skipFunc,
-		NodeName:     h.name,
-		NodeNonce:    uint64(h.nonce),
-	}
+// Connect establishes and serves the outgoing connection. It returns when the connection is over, the error is
+// returned only if the connection was not established.
+func (m *ConnectionManager) Connect(ctx context.Context, addr proto.TCPAddr) error {
+	m.logger.Debug("New outgoing connection", slog.String("address", addr.String()))
 	ap, err := netip.ParseAddrPort(addr.String())
 	if err != nil {
 		return err
 	}
-	ver, err := h.vp.SuggestVersion(ap.Addr())
+	ap = unmap(ap)
+	ver, err := m.vp.SuggestVersion(ap)
 	if err != nil {
 		return err
 	}
-	return outgoing.EstablishConnection(ctx, params, ver, h.nl, h.ndl)
+	dialer := net.Dialer{Timeout: dialTimeout}
+	conn, err := dialer.DialContext(ctx, "tcp", ap.String())
+	if err != nil {
+		return err
+	}
+	return m.serve(ctx, conn, ap, ver, false)
 }
 
-func (h *ConnectionManager) skipFunc(header proto.Header) bool {
-	if r, ok := h.discarded[header.ContentID]; ok {
-		return r
+func (m *ConnectionManager) serve(
+	ctx context.Context, conn net.Conn, remote netip.AddrPort, ver proto.Version, incoming bool,
+) error {
+	handshake := proto.Handshake{
+		AppName:      m.network,
+		Version:      ver,
+		NodeName:     m.name,
+		NodeNonce:    m.nonce,
+		DeclaredAddr: proto.HandshakeTCPAddr(m.declared),
+		Timestamp:    proto.NewTimestampFromTime(time.Now()),
 	}
-	return false
+	c := newConnection(ctx, remote, incoming, handshake, m.vp.ReplyVersion, m.events, m.logger, m.ndl)
+	conf := m.conf.WithHandler(c).WithSlogAttribute(slog.String("peer", remote.String()))
+	s, err := m.net.NewSession(ctx, conn, conf)
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("failed to create session: %w", err)
+	}
+	return c.run(s)
+}
+
+// unmap converts IPv4-mapped IPv6 address to IPv4, peers are identified by IPv4 addresses.
+func unmap(ap netip.AddrPort) netip.AddrPort {
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }

@@ -9,26 +9,21 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
-	"time"
 
-	"github.com/rhansen/go-kairos/kairos"
 	"github.com/wavesplatform/gowaves/pkg/crypto"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/wavesplatform/gowaves/pkg/logging"
-	"github.com/wavesplatform/gowaves/pkg/p2p/peer"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 
 	"github.com/alexeykiselev/waves-fork-detector/chains"
 	"github.com/alexeykiselev/waves-fork-detector/loading"
+	"github.com/alexeykiselev/waves-fork-detector/peerid"
 	"github.com/alexeykiselev/waves-fork-detector/peers"
 )
 
-const (
-	pingInterval = 1 * time.Minute
-	// maxPeersInMessage is the limit of addresses in Peers message, exceeding it gets the sender blacklisted.
-	maxPeersInMessage = 1000
-)
+// maxPeersInMessage is the limit of addresses in Peers message, exceeding it gets the sender blacklisted.
+const maxPeersInMessage = 1000
 
 type Distributor struct {
 	ctx  context.Context
@@ -37,18 +32,17 @@ type Distributor struct {
 	scheme   proto.Scheme
 	registry *peers.Registry
 	linkage  *chains.Linkage
-	parent   peer.Parent
+	events   <-chan networkEvent
 
 	idsCh   chan loading.IDsPackage
 	blockCh chan loading.BlockPackage
-
-	timer *kairos.Timer
 
 	logger *slog.Logger
 }
 
 func NewDistributor(
-	scheme proto.Scheme, linkage *chains.Linkage, registry *peers.Registry, parent peer.Parent, logger *slog.Logger,
+	scheme proto.Scheme, linkage *chains.Linkage, registry *peers.Registry, events <-chan networkEvent,
+	logger *slog.Logger,
 ) *Distributor {
 	idsCh := make(chan loading.IDsPackage)
 	blockCh := make(chan loading.BlockPackage)
@@ -56,10 +50,9 @@ func NewDistributor(
 		scheme:   scheme,
 		linkage:  linkage,
 		registry: registry,
-		parent:   parent,
+		events:   events,
 		idsCh:    idsCh,
 		blockCh:  blockCh,
-		timer:    kairos.NewStoppedTimer(),
 		logger:   logger,
 	}
 }
@@ -70,7 +63,6 @@ func (d *Distributor) Run(ctx context.Context) {
 	d.wait = g.Wait
 
 	g.Go(d.runLoop)
-	d.timer.Reset(pingInterval)
 }
 
 func (d *Distributor) Shutdown() {
@@ -96,135 +88,118 @@ func (d *Distributor) runLoop() error {
 		case <-d.ctx.Done():
 			d.logger.Debug("Distributor shutdown in progress...")
 			return nil
-		case <-d.timer.C:
-			d.logger.Info("Pinging connections")
-			d.pingConnections()
-			d.timer.Reset(pingInterval)
-		case infoMessage := <-d.parent.InfoCh:
-			d.handleInfoMessage(infoMessage)
-		case message := <-d.parent.MessageCh:
-			d.handleMessage(message)
+		case event := <-d.events:
+			d.handleEvent(event)
 		}
 	}
 }
 
-func (d *Distributor) pingConnections() {
-	d.registry.Broadcast(&proto.GetPeersMessage{})
-}
-
-func (d *Distributor) handleInfoMessage(msg peer.InfoMessage) {
-	switch v := msg.Value.(type) {
-	case *peer.Connected:
-		d.handleConnected(v)
-	case *peer.InternalErr:
-		d.handleInternalError(msg.Peer, v)
+func (d *Distributor) handleEvent(event networkEvent) {
+	switch e := event.(type) {
+	case connectedEvent:
+		d.handleConnected(e.conn)
+	case disconnectedEvent:
+		d.handleDisconnected(e.conn, e.err)
+	case messageEvent:
+		d.handleMessage(e.conn, e.message)
 	}
 }
 
-func (d *Distributor) handleConnected(cm *peer.Connected) {
-	ap, err := netip.ParseAddrPort(cm.Peer.RemoteAddr().String())
+func (d *Distributor) handleConnected(conn peers.Connection) {
+	id, err := d.registry.RegisterPeer(conn)
 	if err != nil {
-		d.logger.Warn("Failed to parse address", logging.Error(err))
+		d.logger.Warn("Failed to register peer, closing connection", slog.String("peer", id.String()),
+			logging.Error(err))
+		conn.Close()
 		return
 	}
-	if rpErr := d.registry.RegisterPeer(ap.Addr(), cm.Peer, cm.Peer.Handshake()); rpErr != nil {
-		d.logger.Warn("Failed to check peer", logging.Error(rpErr))
-		return
-	}
-}
-
-func (d *Distributor) handleInternalError(peer peer.Peer, ie *peer.InternalErr) {
-	ap, err := netip.ParseAddrPort(peer.RemoteAddr().String())
+	// A restarted node returns with a new nonce, so it is a new peer. Let it continue from the leash of
+	// the previous peer on the same address.
+	inherited, err := d.linkage.InheritLeash(id, d.registry.ConnectedPeers())
 	if err != nil {
-		d.logger.Warn("Failed to parse address", logging.Error(err))
+		d.logger.Warn("Failed to inherit leash", slog.String("peer", id.String()), logging.Error(err))
 		return
 	}
-	d.logger.Info("Closing connection with peer", slog.String("peer", ap.Addr().String()))
-	d.logger.Debug("Peer failed with error", slog.String("peer", ap.Addr().String()), logging.Error(ie.Err))
-	if clErr := peer.Close(); clErr != nil {
-		d.logger.Warn("Failed to close peer connection", slog.String("peer", ap.Addr().String()), logging.Error(clErr))
-	}
-	if urErr := d.registry.UnregisterPeer(ap.Addr()); urErr != nil {
-		d.logger.Warn("Failed to unregister peer", slog.String("peer", ap.Addr().String()), logging.Error(urErr))
+	if inherited {
+		d.logger.Debug("Peer inherited the leash of a disconnected peer on the same address",
+			slog.String("peer", id.String()))
 	}
 }
 
-func (d *Distributor) handleMessage(msg peer.ProtoMessage) {
-	switch v := msg.Message.(type) {
+func (d *Distributor) handleDisconnected(conn peers.Connection, cause error) {
+	id := peers.ConnectionID(conn)
+	d.logger.Info("Connection with peer closed", slog.String("peer", id.String()))
+	if cause != nil {
+		d.logger.Debug("Peer failed with error", slog.String("peer", id.String()), logging.Error(cause))
+	}
+	if err := d.registry.UnregisterConnection(conn); err != nil {
+		d.logger.Warn("Failed to unregister peer", slog.String("peer", id.String()), logging.Error(err))
+	}
+}
+
+func (d *Distributor) handleMessage(conn peers.Connection, msg proto.Message) {
+	id, ok := d.registry.Registered(conn)
+	if !ok {
+		return // Ignore messages of the connections that failed the registration and are closing.
+	}
+	switch v := msg.(type) {
 	case *proto.GetPeersMessage:
-		d.handleGetPeersMessage(msg.ID)
+		d.handleGetPeersMessage(conn)
 	case *proto.PeersMessage:
 		d.handlePeersMessage(v)
 	case *proto.SignaturesMessage:
-		d.handleSignaturesMessage(msg.ID, v.Signatures)
+		d.handleSignaturesMessage(id, v.Signatures)
 	case *proto.BlockMessage:
-		d.handleBlockMessage(msg.ID, v)
+		d.handleBlockMessage(id, v)
 	case *proto.ScoreMessage:
-		d.handleScoreMessage(msg.ID, v.Score)
+		d.handleScoreMessage(id, v.Score)
 	case *proto.MicroBlockInvMessage:
-		d.handleMicroBlockInvMessage(msg.ID, v)
+		d.handleMicroBlockInvMessage(id, v)
 	case *proto.PBBlockMessage:
-		d.handleProtoBlockMessage(msg.ID, v)
+		d.handleProtoBlockMessage(id, v)
 	case *proto.BlockIDsMessage:
-		d.handleBlockIDsMessage(msg.ID, v.Blocks)
+		d.handleBlockIDsMessage(id, v.Blocks)
 	}
 }
 
-func (d *Distributor) handleScoreMessage(peer peer.Peer, score []byte) {
-	ap, err := netip.ParseAddrPort(peer.RemoteAddr().String())
-	if err != nil {
-		d.logger.Debug("Failed to parse peer address", logging.Error(err))
-		return
-	}
+func (d *Distributor) handleScoreMessage(peer peerid.ID, score []byte) {
 	s := big.NewInt(0).SetBytes(score)
-	d.logger.Debug("New score received", slog.String("score", s.String()), slog.String("peer", ap.Addr().String()))
-	err = d.registry.UpdatePeerScore(ap.Addr(), s)
-	if err != nil {
-		d.logger.Debug("Failed to update score of peer", slog.String("peer", ap.Addr().String()), logging.Error(err))
-		return
+	d.logger.Debug("New score received", slog.String("score", s.String()), slog.String("peer", peer.String()))
+	if err := d.registry.UpdatePeerScore(peer, s); err != nil {
+		d.logger.Debug("Failed to update score of peer", slog.String("peer", peer.String()), logging.Error(err))
 	}
 }
 
-func (d *Distributor) handleBlockMessage(peer peer.Peer, bm *proto.BlockMessage) {
+func (d *Distributor) handleBlockMessage(peer peerid.ID, bm *proto.BlockMessage) {
 	b := &proto.Block{}
 	if err := b.UnmarshalBinary(bm.BlockBytes, d.scheme); err != nil {
-		d.logger.Warn("Failed to unmarshal block from peer", slog.String("peer", peer.RemoteAddr().String()),
-			logging.Error(err))
+		d.logger.Warn("Failed to unmarshal block from peer", slog.String("peer", peer.String()), logging.Error(err))
 		return
 	}
-	d.logger.Info("Block received from peer", slog.String("block", b.BlockID().String()),
-		slog.String("peer", peer.RemoteAddr().String()))
-	if err := d.handleBlock(b, peer.RemoteAddr()); err != nil {
-		d.logger.Warn("Failed to handle block from peer", slog.String("peer", peer.RemoteAddr().String()), logging.Error(err))
-	}
+	d.handleBlock(b, peer)
 }
 
-func (d *Distributor) handleProtoBlockMessage(peer peer.Peer, bm *proto.PBBlockMessage) {
+func (d *Distributor) handleProtoBlockMessage(peer peerid.ID, bm *proto.PBBlockMessage) {
 	b := &proto.Block{}
 	if err := b.UnmarshalFromProtobuf(bm.PBBlockBytes); err != nil {
-		d.logger.Warn("Failed to unmarshal protobuf block from peer", slog.String("peer", peer.RemoteAddr().String()),
+		d.logger.Warn("Failed to unmarshal protobuf block from peer", slog.String("peer", peer.String()),
 			logging.Error(err))
 		return
 	}
-	d.logger.Info("Block received from peer", slog.String("block", b.BlockID().String()),
-		slog.String("peer", peer.RemoteAddr().String()))
-	if err := d.handleBlock(b, peer.RemoteAddr()); err != nil {
-		d.logger.Warn("Failed to handle block from peer", slog.String("peer", peer.RemoteAddr().String()), logging.Error(err))
-	}
+	d.handleBlock(b, peer)
 }
 
-func (d *Distributor) handleBlock(block *proto.Block, addr proto.TCPAddr) error {
-	ap, err := netip.ParseAddrPort(addr.String())
-	if err != nil {
-		return fmt.Errorf("failed to parse peer remote address: %w", err)
-	}
-	if putErr := d.linkage.PutBlock(block, ap.Addr()); putErr != nil && !errors.Is(putErr, chains.ErrParentNotFound) {
-		return fmt.Errorf("failed to append block: %w", err)
+func (d *Distributor) handleBlock(block *proto.Block, peer peerid.ID) {
+	d.logger.Info("Block received from peer", slog.String("block", block.BlockID().String()),
+		slog.String("peer", peer.String()))
+	if err := d.linkage.PutBlock(block, peer); err != nil && !errors.Is(err, chains.ErrParentNotFound) {
+		d.logger.Warn("Failed to handle block from peer", slog.String("peer", peer.String()),
+			logging.Error(fmt.Errorf("failed to append block: %w", err)))
+		return
 	}
 	d.logger.Debug("Block was appended", slog.String("block", block.BlockID().String()),
-		slog.String("peer", ap.Addr().String()))
-	d.blockCh <- loading.BlockPackage{Peer: ap.Addr(), Block: block}
-	return nil
+		slog.String("peer", peer.String()))
+	d.blockCh <- loading.BlockPackage{Peer: peer, Block: block}
 }
 
 func (d *Distributor) handlePeersMessage(pm *proto.PeersMessage) {
@@ -244,8 +219,8 @@ func (d *Distributor) handlePeersMessage(pm *proto.PeersMessage) {
 	}
 }
 
-func (d *Distributor) handleGetPeersMessage(peer peer.Peer) {
-	d.logger.Debug("Get peers request received", slog.String("peer", peer.RemoteAddr().String()))
+func (d *Distributor) handleGetPeersMessage(conn peers.Connection) {
+	d.logger.Debug("Get peers request received", slog.String("peer", conn.RemoteAddrPort().String()))
 	activePeers, err := d.registry.ActivePeers()
 	if err != nil {
 		d.logger.Warn("Failed to get peers", logging.Error(err))
@@ -264,57 +239,39 @@ func (d *Distributor) handleGetPeersMessage(peer peer.Peer) {
 		rand.Shuffle(len(infos), swap) //nolint:gosec // No need for crypto random here.
 		infos = infos[:maxPeersInMessage]
 	}
-	peersMessage := &proto.PeersMessage{
-		Peers: infos,
-	}
-	peer.SendMessage(peersMessage)
+	conn.Send(&proto.PeersMessage{Peers: infos})
 }
 
-func (d *Distributor) handleSignaturesMessage(peer peer.Peer, signatures []crypto.Signature) {
-	ap, err := netip.ParseAddrPort(peer.RemoteAddr().String())
-	if err != nil {
-		d.logger.Warn("Failed to parse peer address", logging.Error(err))
-		return
-	}
+func (d *Distributor) handleSignaturesMessage(peer peerid.ID, signatures []crypto.Signature) {
 	ids := make([]proto.BlockID, len(signatures))
 	for i, s := range signatures {
 		ids[i] = proto.NewBlockIDFromSignature(s)
 	}
-	d.logger.Debug("Signatures received", slog.String("peer", ap.Addr().String()))
-	d.idsCh <- loading.IDsPackage{Peer: ap.Addr(), IDs: ids}
+	d.logger.Debug("Signatures received", slog.String("peer", peer.String()))
+	d.idsCh <- loading.IDsPackage{Peer: peer, IDs: ids}
 }
 
-func (d *Distributor) handleBlockIDsMessage(peer peer.Peer, ids []proto.BlockID) {
-	ap, err := netip.ParseAddrPort(peer.RemoteAddr().String())
-	if err != nil {
-		d.logger.Warn("Failed to parse peer address", logging.Error(err))
-		return
-	}
+func (d *Distributor) handleBlockIDsMessage(peer peerid.ID, ids []proto.BlockID) {
 	if len(ids) == 0 {
-		d.logger.Warn("Empty IDs list received", slog.String("peer", ap.Addr().String()))
+		d.logger.Warn("Empty IDs list received", slog.String("peer", peer.String()))
 		return
 	}
 	d.logger.Debug("Block IDs received", slog.String("first", ids[0].ShortString()),
-		slog.String("last", ids[len(ids)-1].ShortString()), slog.String("peer", ap.Addr().String()))
-	d.idsCh <- loading.IDsPackage{Peer: ap.Addr(), IDs: ids}
+		slog.String("last", ids[len(ids)-1].ShortString()), slog.String("peer", peer.String()))
+	d.idsCh <- loading.IDsPackage{Peer: peer, IDs: ids}
 }
 
-func (d *Distributor) handleMicroBlockInvMessage(peer peer.Peer, msg *proto.MicroBlockInvMessage) {
-	ap, err := netip.ParseAddrPort(peer.RemoteAddr().String())
-	if err != nil {
-		d.logger.Warn("Failed to parse peer address", logging.Error(err))
-		return
-	}
+func (d *Distributor) handleMicroBlockInvMessage(peer peerid.ID, msg *proto.MicroBlockInvMessage) {
 	inv := &proto.MicroBlockInv{}
 	if umErr := inv.UnmarshalBinary(msg.Body); umErr != nil {
 		d.logger.Warn("Failed to unmarshal MicroBlockInv message", logging.Error(umErr))
 		return
 	}
-	if putErr := d.linkage.PutMicroBlock(inv, ap.Addr()); putErr != nil {
+	if putErr := d.linkage.PutMicroBlock(inv, peer); putErr != nil {
 		d.logger.Warn("Failed to append micro-block", slog.String("block", inv.TotalBlockID.String()),
-			slog.String("peer", ap.Addr().String()), logging.Error(putErr))
+			slog.String("peer", peer.String()), logging.Error(putErr))
 		return
 	}
 	d.logger.Info("Micro-block received from peer", slog.String("block", inv.TotalBlockID.String()),
-		slog.String("peer", ap.Addr().String()))
+		slog.String("peer", peer.String()))
 }

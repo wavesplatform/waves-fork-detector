@@ -11,9 +11,9 @@ paths:
     get:
       summary: Retrieve all known nodes.
       description: |-
-        The method returns a list of addresses of all known nodes.
-        These addresses were received from other nodes during the known node exchange,
-        but a connection to all of them is not guaranteed.
+        The method returns a list of all known nodes: the nodes that sent a handshake
+        to Fork Detector at least once. Network addresses that were only received from other nodes
+        are returned by the method `/api/addresses`.
       responses:
         '200':
           description: A list of all known nodes.
@@ -23,6 +23,44 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Peer'
+
+  /api/peers/{address}:
+    get:
+      summary: Retrieve known nodes on an IP address.
+      description: |-
+        The method returns the list of known nodes selected by the `address` parameter:
+        all nodes on the given IP address, or the single node with the given identifier `IP-nonce`.
+        Many nodes can work on the same IP address, so the reply is always a list.
+      parameters:
+        - $ref: '#/components/parameters/PeerSelector'
+      responses:
+        '200':
+          description: A list of selected nodes, empty if no nodes are known.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Peer'
+        '400':
+          description: Invalid IP address or node identifier.
+
+  /api/addresses:
+    get:
+      summary: Retrieve all known network addresses.
+      description: |-
+        The method returns a list of all known network addresses of nodes: the configured seeds,
+        the addresses received from other nodes during the known node exchange, and the addresses declared
+        by connected nodes. A connection to all of them is not guaranteed.
+      responses:
+        '200':
+          description: A list of all known addresses.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Address'
 
   /api/peers/friendly:
     get:
@@ -112,8 +150,11 @@ paths:
           in: query
           schema:
             type: string
-            pattern: ^((\d{1,3}\.){3}\d{1,3})(,(\d{1,3}\.){3}\d{1,3})*$
-          description: Comma-separated list of node addresses.
+            pattern: ^((\d{1,3}\.){3}\d{1,3}(-\d+)?)(,\s*(\d{1,3}\.){3}\d{1,3}(-\d+)?)*$
+            example: "78.46.193.104,78.46.163.61-325196"
+          description: |-
+            Comma-separated list of node identifiers `IP-nonce` and IP addresses.
+            An IP address selects all nodes on it.
       responses:
         '200':
           description: A list of chains.
@@ -134,8 +175,11 @@ paths:
           in: query
           schema:
             type: string
-            pattern: ^((\d{1,3}\.){3}\d{1,3})(,(\d{1,3}\.){3}\d{1,3})*$
-          description: Comma-separated list of node addresses.
+            pattern: ^((\d{1,3}\.){3}\d{1,3}(-\d+)?)(,\s*(\d{1,3}\.){3}\d{1,3}(-\d+)?)*$
+            example: "78.46.193.104,78.46.163.61-325196"
+          description: |-
+            Comma-separated list of node identifiers `IP-nonce` and IP addresses.
+            An IP address selects all nodes on it.
       responses:
         '200':
           description: A list of active chains.
@@ -152,36 +196,37 @@ paths:
       description: |-
         The method returns information about the chain linked to the given node.
         This method is useful for quickly checking the node’s fork.
+
+        For a node identifier `IP-nonce` the reply is the chain of the node.
+        For an IP address the reply is the list of chains of all nodes on that address, each chain only once.
       parameters:
-        - name: address
-          in: path
-          required: true
-          schema:
-            type: string
-            pattern: ^((\d{1,3}\.){3}\d{1,3})?$
-          description: Node address.
+        - $ref: '#/components/parameters/PeerSelector'
       responses:
         '200':
-          description: Chain information.
+          description: Chain information for an identifier, or a list of chains for an IP address.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Fork'
+                oneOf:
+                  - $ref: '#/components/schemas/Fork'
+                  - type: array
+                    items:
+                      $ref: '#/components/schemas/Fork'
+        '400':
+          description: Invalid IP address or node identifier.
+        '404':
+          description: No selected node is linked to a chain.
 
-  /api/forks/{address}/generators/{blocks}:
+  /api/fork/{address}/generators/{blocks}:
     get:
       summary: Retrieve generator addresses.
       description: |-
         The method returns an aggregated list of generator addresses for the chain
         of the given node and for the specified number of the most recent blocks.
+
+        An IP address is accepted only while all nodes on it are on the same chain.
       parameters:
-        - name: address
-          in: path
-          required: true
-          schema:
-            type: string
-            pattern: ^((\d{1,3}\.){3}\d{1,3})?$
-          description: Node address.
+        - $ref: '#/components/parameters/PeerSelector'
         - name: blocks
           in: path
           required: true
@@ -206,30 +251,100 @@ paths:
                       type: integer
                       example: 4
                       description: Number of blocks created by the generator.
+        '400':
+          description: Invalid IP address, node identifier or number of blocks.
+        '404':
+          description: No selected node is linked to a chain.
+        '409':
+          description: Nodes on the IP address are on different chains, select the node by its identifier.
 
 components:
+  parameters:
+    PeerSelector:
+      name: address
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: ^(\d{1,3}\.){3}\d{1,3}(-\d+)?$
+      examples:
+        node:
+          value: "78.46.193.104-325196"
+          summary: Identifier of a node, selects the single node.
+        address:
+          value: "78.46.193.104"
+          summary: IP address, selects all nodes on it.
+      description: Node identifier `IP-nonce` or IP address.
+
   schemas:
     Peer:
       type: object
+      description: |-
+        A node that sent a handshake to Fork Detector at least once.
+        A node is identified by its IP address and the nonce from its handshake,
+        so many nodes on the same IP address are different peers.
+      properties:
+        id:
+          type: string
+          example: "79.199.35.153-325196"
+          description: Identifier of the node in the form of `IP-nonce`.
+        address:
+          type: string
+          example: "79.199.35.153:6868"
+          description: |-
+            IP address of the node and the port from its declared address.
+            The port has a zero value if the node declared no address.
+        nonce:
+          type: integer
+          example: 325196
+          description: Nonce from the handshake of the node.
+        name:
+          type: string
+          example: "node"
+          description: Node name.
+        version:
+          type: string
+          example: "1.5.8"
+          description: Node version.
+        state:
+          type: integer
+          example: 1
+          enum:
+            - 1
+            - 2
+          description: |-
+            State of the node. Possible values:
+            - `1` (_Connected_) - successful connection was made, and the network byte and version are acceptable;
+            - `2` (_Hostile_) - successful connection was established, but the network byte or version is not acceptable.
+        score:
+          type: integer
+          nullable: true
+          example: 967109273317885729102590
+          description: Last known Score value; `null` if the node did not report it.
+        last_seen:
+          type: string
+          format: date-time
+          example: "2024-11-06T12:26:11Z"
+          description: |-
+            Time of the last activity of the node: the last successful handshake, Score update or disconnection.
+            Records without this field receive the current time during pruning after an upgrade.
+            Only nodes connected at the moment or seen within the last 96 hours are advertised to other nodes.
+            Nodes not seen for 30 days are removed from storage, except connected ones.
+
+    Address:
+      type: object
+      description: A network address of a node, the place to establish a connection to.
       properties:
         address:
           type: string
-          example: "79.199.35.153:0"
-          description: |-
-            IP address and port of the node.
-            The port has a zero value in case of an incoming connection (node on an ephemeral port) or if no connection was established.
-        nonce:
-          type: integer
-          example: 0
-          description: Random nonce; zero if no connection was made.
-        name:
-          type: string
-          example: ""
-          description: Node name; empty string if no connection was made.
+          example: "79.199.35.153:6868"
+          description: IP address and port to connect to.
         version:
           type: string
-          example: "0.0.0"
-          description: Node version; zero if no connection was established.
+          example: "1.5.0"
+          description: |-
+            Version to use in the next connection attempt.
+            After a successful connection it is the version of the node.
         state:
           type: integer
           example: 0
@@ -238,30 +353,23 @@ components:
             - 1
             - 2
           description: |-
-            State of the connection. Possible values:
-            - `0` (_Unknown_) - unknown node, no successful connection was made to the address;
+            State of the address. Possible values:
+            - `0` (_Unknown_) - no successful connection was made to the address;
             - `1` (_Connected_) - successful connection was made, and the network byte and version are acceptable;
             - `2` (_Hostile_) - successful connection was established, but the network byte or version is not acceptable.
         next_attempt:
           type: string
           format: date-time
-          example: "0001-01-01T00:00:00Z"
-          description: Next connection attempt time. This field is used during version selection.
-        score:
-          type: integer
-          nullable: true
-          example: null
-          description: Last known Score value; `null` if there was no connection.
+          example: "2024-11-06T12:36:11Z"
+          description: Time when the next connection attempt is allowed. This field is used during version selection.
         last_seen:
           type: string
           format: date-time
           example: "2024-11-06T12:26:11Z"
           description: |-
-            Time of the last activity of the node: the last successful handshake, Score update or disconnection.
-            For a node that was never connected, it is the time when its address was discovered.
-            Legacy records without this field, including configured seeds, receive the current time during pruning after an upgrade.
-            Only nodes connected at the moment or seen within the last 96 hours are advertised to other nodes.
-            Nodes not seen for 30 days are removed from storage, except the configured seed peers.
+            Time of the last successful connection to the address or disconnection from it.
+            For an address that was never connected, it is the time when the address was discovered.
+            Addresses not seen for 30 days are removed from storage, except the configured seeds.
 
     Head:
       type: object
@@ -320,8 +428,8 @@ components:
           type: array
           items:
             type: string
-            example: "52.203.105.100"
-          description: List of node addresses reporting the block.
+            example: "52.203.105.100-325196"
+          description: List of identifiers of nodes reporting the block.
 
     Status:
       type: object
@@ -338,6 +446,10 @@ components:
           type: integer
           example: 76
           description: Count of long forks (chain length > 10).
+        addresses_count:
+          type: integer
+          example: 2540
+          description: Count of all known network addresses.
         all_peers_count:
           type: integer
           example: 1993
@@ -391,8 +503,8 @@ components:
           type: array
           items:
             type: string
-            example: "209.145.51.189"
-          description: List of node addresses on the chain.
+            example: "209.145.51.189-325196"
+          description: List of identifiers of nodes on the chain.
         last_common_block:
           type: string
           example: "6i1F61esPX8Gbyhs14Df39e1ewS5CnnLJVkehjg7D4aA"
