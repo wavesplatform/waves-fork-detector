@@ -236,7 +236,7 @@ func (d *Distributor) handleGetPeersMessage(conn peers.Connection) {
 	}
 	if len(infos) > maxPeersInMessage {
 		swap := func(i, j int) { infos[i], infos[j] = infos[j], infos[i] }
-		rand.Shuffle(len(infos), swap) //nolint:gosec // No need for crypto random here.
+		rand.Shuffle(len(infos), swap)
 		infos = infos[:maxPeersInMessage]
 	}
 	conn.Send(&proto.PeersMessage{Peers: infos})
