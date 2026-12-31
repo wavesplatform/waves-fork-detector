@@ -141,6 +141,7 @@ func (a *API) routes(rootMountPath string, swaggerFS fs.FS) chi.Router {
 		r.Get("/leashes", a.leashes)
 		r.Get("/status", a.status)
 		r.Get("/forks", a.forks)
+		r.Get("/longest", a.longest)
 		r.Get("/active-forks", a.activeForks)
 		r.Get("/fork/{address}", a.fork)
 		r.Get("/fork/{address}/generators/{blocks}", a.forkGenerators)
@@ -342,6 +343,14 @@ func (a *API) leashes(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (a *API) forks(w http.ResponseWriter, r *http.Request) {
+	a.serveForks(w, r, false)
+}
+
+func (a *API) longest(w http.ResponseWriter, r *http.Request) {
+	a.serveForks(w, r, true)
+}
+
+func (a *API) serveForks(w http.ResponseWriter, r *http.Request, longestOnly bool) {
 	ps, err := getPeers(r)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusBadRequest)
@@ -352,7 +361,16 @@ func (a *API) forks(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("Failed to complete request: %v", err), http.StatusInternalServerError)
 		return
 	}
-	err = json.NewEncoder(w).Encode(forks)
+	if longestOnly {
+		if len(forks) == 0 {
+			http.Error(w, "Longest fork not found", http.StatusNotFound)
+			return
+		}
+		// Linkage ranks forks after applying the peer filter.
+		err = json.NewEncoder(w).Encode(forks[0])
+	} else {
+		err = json.NewEncoder(w).Encode(forks)
+	}
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to marshal status to JSON: %v", err), http.StatusInternalServerError)
 		return

@@ -295,6 +295,17 @@ Reply fields:
 * `last_common_block` — ID of the last common block with the main chain.
 * `length` — length of the chain, i.e., the number of blocks on the alternative chain since it diverged from the main chain.
 
+### `GET` `/api/longest`
+
+Returns the main chain as a single fork object, the first entry of [GET /api/forks](#get-apiforks) for the same selection. The optional `peers` parameter accepts a comma-separated list of IP addresses and `IP-nonce` identifiers. A missing or empty filter includes all known nodes, even disconnected ones.
+
+A malformed selector returns 400. If no chain matches, the response is 404.
+
+Request example:
+```bash
+curl -X GET "http://127.0.0.1:8080/api/longest?peers=78.46.193.104,78.46.163.61-325196"
+```
+
 ### `GET` `/api/active-forks`
 
 The method returns a list of chains linked to the currently connected nodes.
