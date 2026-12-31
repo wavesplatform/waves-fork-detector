@@ -188,6 +188,63 @@ func TestForksFilter(t *testing.T) {
 	}
 }
 
+func TestLongest(t *testing.T) {
+	a := newTestAPI(t)
+
+	// Without a filter, returns the global longest chain across all known nodes.
+	var fork chains.Fork
+	require.Equal(t, http.StatusOK, a.get(t, "/longest", &fork))
+	assert.True(t, fork.Longest)
+	assert.Equal(t, a.forkB, fork.HeadBlock)
+	assert.ElementsMatch(t, []peerid.ID{a.b, a.c}, fork.Peers)
+	assert.Equal(t, fork.HeadBlock, fork.LastCommonBlock)
+	assert.Zero(t, fork.Length)
+
+	var unfiltered chains.Fork
+	require.Equal(t, http.StatusOK, a.get(t, "/longest?peers=", &unfiltered))
+	assert.Equal(t, fork, unfiltered)
+
+	// Peer a disconnects; /longest still includes all known nodes (not just connected ones).
+	require.NoError(t, a.reg.UnregisterConnection(a.connA))
+	require.Equal(t, http.StatusOK, a.get(t, "/longest?peers=8.8.8.8-1", &fork))
+	assert.True(t, fork.Longest)
+	assert.Equal(t, a.forkA, fork.HeadBlock)
+	assert.Equal(t, []peerid.ID{a.a}, fork.Peers)
+
+	require.Equal(t, http.StatusOK, a.get(t, "/longest?peers=8.8.8.8", &fork))
+	assert.True(t, fork.Longest)
+	assert.Equal(t, a.forkB, fork.HeadBlock)
+	assert.Equal(t, []peerid.ID{a.b}, fork.Peers)
+
+	require.Equal(t, http.StatusOK, a.get(t, "/longest?peers=8.8.8.8-2,%209.9.9.9", &fork))
+	assert.True(t, fork.Longest)
+	assert.Equal(t, a.forkB, fork.HeadBlock)
+	assert.ElementsMatch(t, []peerid.ID{a.b, a.c}, fork.Peers)
+
+	assert.Equal(t, http.StatusNotFound, a.get(t, "/longest?peers=7.7.7.7", nil))
+	assert.Equal(t, http.StatusBadRequest, a.get(t, "/longest?peers=8.8.8.8-", nil))
+}
+
+func TestLongestEmpty(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	reg, err := peers.NewRegistry(proto.TestNetScheme, proto.TCPAddr{},
+		[]proto.Version{proto.NewVersion(1, 5, 0)}, t.TempDir(), logger)
+	require.NoError(t, err)
+	genesis := settings.MustTestNetSettings().Genesis
+	linkage, err := chains.NewLinkage(t.TempDir(), proto.TestNetScheme, genesis, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		linkage.Close()
+		require.NoError(t, reg.Close())
+	})
+	a, err := NewAPI(reg, linkage, "127.0.0.1:0", logger)
+	require.NoError(t, err)
+
+	rec := httptest.NewRecorder()
+	a.srv.Handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/longest", nil))
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
 func TestActiveForksOfConnectedPeersOnly(t *testing.T) {
 	a := newTestAPI(t)
 	// Peer a disconnects, its fork is not active anymore, but it is still known.
